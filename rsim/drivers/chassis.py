@@ -12,11 +12,13 @@ class ChassisFactory:
     simulate: bool = False
     motion_enabled: bool | None = None
     control: object = None
+    navigation_name: str | None = None
     FACTORY_VERSION: ClassVar[str] = 'chassis-service-factory-v1'
 
     def __post_init__(self):
         from rsim.runtime.service import topic_prefix
         topic_prefix(self.name)
+        topic_prefix(self.navigation_name or self.name+'_navigation')
         freeze_fields(self)
 
     @staticmethod
@@ -43,7 +45,29 @@ class ChassisFactory:
         from rsim.components.motion import ChassisController
 
         def service_for(controller, state):
-            service = MotionService(controller, name=name, state=state, transport=transport)
+            from rsim.core import CommandMux, CommandInput, Connect, VelocityCommand
+            from rsim.components.command_channel import CommandChannel, MuxConnection
+            channels = {key: CommandChannel(max_ttl=controller.velocity.guard.max_ttl_ns/1e9,
+                                           wait_for_delivery=key == 'manual')
+                        for key in ('manual', 'navigation')}
+            options = {key: getattr(controller, key) for key in (
+                'motion_enabled', 'hz', 'max_linear', 'max_angular', 'min_angular',
+                'linear_acceleration', 'angular_acceleration', 'distance_tolerance',
+                'angle_tolerance', 'pose_timeout', 'command_ttl', 'settle_samples')}
+            controllers = {key: ChassisController(pose=controller.pose._target, velocity=channel.command, **options)
+                           for key, channel in channels.items()}
+            mux = CommandMux(manual=CommandInput(channels['manual'].output, priority=100, timeout=.5),
+                navigation=CommandInput(channels['navigation'].output, priority=10, timeout=.5),
+                fallback=VelocityCommand(), ttl=min(.25, controller.command_ttl), hz=200)
+            connection = MuxConnection(mux, controller.velocity, channels)
+            service = MotionService(controllers['manual'], name=name, state=state, transport=transport)
+            navigation = MotionService(controllers['navigation'],
+                name=self.navigation_name or name+'_navigation', state=state, transport=transport)
+            for channel, target in (('manual', service), ('navigation', navigation)):
+                target.mux, target.channel = mux, channel
+            service.dependencies += (navigation, connection)
+            service.navigation, service.channels = navigation, channels
+            service.actuator, service.connection = controller.velocity, connection
             validate_component_ports(service, self.port_specs(pose=controller.pose))
             return service
 
@@ -83,7 +107,7 @@ class ChassisFactory:
 
 
 def Chassis(robot=None, *, name='chassis', simulate=False, motion_enabled=None,
-            transport=None, control=None, pose=None, velocity=None, state=None):
+            transport=None, control=None, pose=None, velocity=None, state=None, navigation_name=None):
     """Compatibility constructor; resources are injected into the recipe build."""
-    return ChassisFactory(name, simulate, motion_enabled, control).build(
+    return ChassisFactory(name, simulate, motion_enabled, control, navigation_name).build(
         robot, transport=transport, pose=pose, velocity=velocity, state=state)

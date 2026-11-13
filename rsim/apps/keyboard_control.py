@@ -98,7 +98,7 @@ def main():
                         format="%(asctime)s %(levelname)s [%(process)d] %(name)s: %(message)s")
     faulthandler.enable()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default="configs/keyboard.yaml")
+    parser.add_argument("--config", default="configs/control/keyboard.yaml")
     parser.add_argument(
         "--input",
         choices=("auto", "terminal", "pynput", "pygame"),

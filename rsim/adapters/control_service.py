@@ -31,6 +31,7 @@ class MotionService(RPCServer):
         self.pose._target = controller.pose
         self.state = self.signal("state", history=32, clock="host:monotonic")
         self._lease = None
+        self.mux, self.channel = None, None
 
     async def open(self):
         self._lease = acquire_device(
@@ -79,6 +80,8 @@ class MotionService(RPCServer):
         session = request["session"]
         sequence = request["sequence"]
         deadline = request["deadline_ns"]
+        if type(deadline) is int and deadline <= now:
+            raise RemoteError('command expired before service admission', reason='expired')
         if (
             not isinstance(session, str)
             or not 1 <= len(session) <= 128
@@ -106,7 +109,7 @@ class MotionService(RPCServer):
             raise RemoteError("another client owns chassis control")
         if op == "renew":
             if self.owner != session:
-                raise RemoteError("control lease expired")
+                raise RemoteError("control lease expired", reason='lease_expired')
             self.deadline = deadline
             return {"renewed": True}
         if op not in ("velocity", "move", "rotate"):
@@ -118,14 +121,9 @@ class MotionService(RPCServer):
                 float(request["linear_x"]), float(request["angular_z"])
             )
             # Validate/execute before granting ownership on rejected commands.
-            await self.controller.drive(
-                command,
-                ttl=min(
-                    self.controller.command_ttl, (deadline - time.monotonic_ns()) / 1e9
-                ),
-            )
+            result = await self.controller.drive(command, deadline_ns=deadline)
             self.owner, self.deadline = session, deadline
-            return {"accepted": True}
+            return {"accepted": True, **(result if isinstance(result, dict) else {})}
         value = float(request["value"])
         timeout = float(request["timeout"])
         if (
@@ -179,6 +177,8 @@ class MotionService(RPCServer):
             max_linear=self.controller.max_linear,
             max_angular=self.controller.max_angular,
             hardware=hardware,
+            channel=self.channel,
+            selected=None if self.mux is None else self.mux.selected,
         )
         packet = dict(
             generation=self.generation,

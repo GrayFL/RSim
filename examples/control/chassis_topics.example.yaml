@@ -1,7 +1,8 @@
 # Controller host: topic names and algorithm settings only; no hardware ports.
 chassis:
-  directory: ../assets/chassis-controller
-  estimator: wheel_imu
+  directory: ../../assets/chassis-controller
+  mode: EKF
+  feedback: ekf
   stm32: {namespace: /rsim/chassis}
   imu: {topic: /rsim/chassis/imu/data}
   imu_mount:
@@ -9,7 +10,11 @@ chassis:
     ego_frame: imu_frame
     position: [0, 0, 0]  # replace with measured mount
     rotation: [0, 0, 0, 1]
-  # To use scan_imu, start the lidar independently and add these fields:
+  # EKF_ICP keeps the fast EKF and adds scan fusion. feedback stays independent.
+  # Start lidar separately; replace these example extrinsics before use.
+  scan: {topic: /rsim/chassis/scan_raw}
+  scan_mount: {wrd_frame: base_footprint, ego_frame: laser_frame, position: [0, 0, 0], rotation: [0, 0, 0, 1]}
+  # Optional measured self-occlusion filter:
   # scan:
   #   topic: /rsim/chassis/scan_raw
   #   filter:
@@ -24,6 +29,10 @@ chassis:
     prefix: /rsim/chassis_odometry
     world_frame: odom_fused
     input_timeout: 0.3
+    parameters: {frequency: 50.0}
+  icp_odometry:
+    prefix: /rsim/chassis_odometry_icp
+    world_frame: odom_fused_icp
     parameters: {frequency: 50.0}
   control:
     command_ttl: 0.2

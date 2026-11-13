@@ -215,7 +215,8 @@ def read_config(path):
     return config
 
 
-def source_reference(value, *, kind, default_topic=None, history=512, clocks=('ros:system',)):
+def source_reference(value, *, kind, default_topic=None, history=512, clocks=('ros:system',),
+                     default_clock='ros:system'):
     """Validate a pure connection description without starting a provider."""
     if value is None:
         if default_topic is None:
@@ -225,7 +226,7 @@ def source_reference(value, *, kind, default_topic=None, history=512, clocks=('r
         raise TypeError('source reference must be pure data; inject live sources into build()')
     common = {'kind', 'clock', 'history', 'revision'}
     source_kind = value.get('kind')
-    allowed = common | ({'topic'} if source_kind == 'ros_topic' else
+    allowed = common | ({'topic', 'hz', 'queue_size', 'batch_size', 'reliability', 'durability'} if source_kind == 'ros_topic' else
                         {'key', 'port', 'interface_version', 'schema', 'transport'}
                         if source_kind == 'shared_device' else
                         {'key', 'version', 'port', 'transport', 'bundle_stream'} if source_kind == 'shared_sensor' else set())
@@ -233,13 +234,16 @@ def source_reference(value, *, kind, default_topic=None, history=512, clocks=('r
     if source_kind not in ('ros_topic', 'shared_device', 'shared_sensor'):
         raise ValueError('source kind must be ros_topic, shared_device or shared_sensor')
     result = dict(value)
-    result.setdefault('clock', 'ros:system')
+    result.setdefault('clock', default_clock)
     result.setdefault('history', history)
     positive(result['history'], 'source history', integer=True)
     if not isinstance(result['clock'], str) or not result['clock'] or (clocks is not None and result['clock'] not in clocks):
         raise ValueError('source clock must match its explicit clock contract')
     if source_kind == 'ros_topic':
         absolute_name(result.get('topic'), 'source topic')
+        from .ros_topics import ROS2TopicFactory
+        ROS2TopicFactory(kind=kind, **{name: value for name, value in result.items()
+                                     if name not in ('kind', 'revision')})
     else:
         for name in ('key', 'version' if source_kind == 'shared_sensor' else 'interface_version'):
             if not isinstance(result.get(name), str) or not result[name]:
@@ -261,9 +265,9 @@ def source_reference(value, *, kind, default_topic=None, history=512, clocks=('r
 def connect_source(reference, *, kind, ros=None):
     settings = plain(reference)
     if settings['kind'] == 'ros_topic':
-        from rsim.adapters.ros2.sensor import RosSensor
-        return getattr(RosSensor(settings['topic'], kind, ros=ros, clock=settings['clock'],
-                                 history=settings['history'], hz=500), kind)
+        from .ros_topics import ROS2TopicFactory
+        return ROS2TopicFactory(kind=kind, **{name: value for name, value in settings.items()
+                               if name not in ('kind', 'revision')}).build(ros=ros).output
     from rsim.runtime.sharing import SharedComponent, PortSpec
     from rsim.transport.descriptor import TransportConfig
     name = settings['port']

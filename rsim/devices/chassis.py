@@ -5,16 +5,20 @@ import json
 import math
 import time
 import uuid
+from collections import deque
 
 from rsim.core.commands import CommandSink, CommandRejected, VelocityCommand
 from rsim.runtime.service import RPCClient, RemoteError
 
 
 class Chassis(RPCClient):
-    def __init__(self, name="chassis", *, transport=None, history=128, lease_ttl=0.3):
+    def __init__(self, name="chassis", *, transport=None, history=128, lease_ttl=0.3,
+                 channel='manual'):
         if not 0.15 <= lease_ttl <= 0.5:
             raise ValueError("lease_ttl must be in [0.15, 0.5] seconds")
-        super().__init__(name, transport=transport)
+        if channel not in ('manual', 'navigation'):
+            raise ValueError('channel must be manual or navigation')
+        super().__init__(name if channel == 'manual' else name+'_navigation', transport=transport)
         self.pose = self.signal("pose", history=history)
         self.state = self.signal("state", history=32)
         self.velocity = CommandSink(
@@ -24,9 +28,10 @@ class Chassis(RPCClient):
             fallback=VelocityCommand(),
             safe=self._safe,
             max_ttl=0.5,
-            hz=100,
+            hz=200,
         )
         self.lease_ttl = lease_ttl
+        self.channel = channel
 
     async def open(self):
         # Resolve the optional pose dependency before starting time-sensitive
@@ -44,6 +49,8 @@ class Chassis(RPCClient):
         self.clock_sample_ns = 0
         self.manual = False
         self.action_active = False
+        self.last_velocity_sequence = 0
+        self.command_timings = deque(maxlen=4096)
         await super().open()
         async with asyncio.timeout(15):
             while self.generation is None:
@@ -100,11 +107,18 @@ class Chassis(RPCClient):
 
     async def renew(self):
         if self.owns:
+            previous = self.last_velocity_sequence
             try:
                 await self._call("renew")
-            except (RemoteError, TimeoutError):
-                if self.owns:
+            except (RemoteError, TimeoutError) as exc:
+                if not self.owns:
+                    return
+                if getattr(exc, 'reason', None) != 'lease_expired' or not self.manual:
                     raise
+                # No replay: only a NEW streaming command may reacquire the
+                # channel. Relative actions still fail on lease loss.
+                if previous == self.last_velocity_sequence:
+                    self.owns = self.manual = False
 
     async def feedback(self):
         while self.states:
@@ -132,7 +146,10 @@ class Chassis(RPCClient):
             raise CommandRejected("expected VelocityCommand")
         if self.action_active:
             raise CommandRejected("a movement is already active")
+        started = time.monotonic_ns()
+        outcome = 'accepted'
         try:
+            sequence = self.sequence + 1
             result = await self._call(
                 "velocity",
                 deadline=envelope.deadline_ns,
@@ -141,14 +158,23 @@ class Chassis(RPCClient):
             )
             self.owns = True
             self.manual = True
+            self.last_velocity_sequence = sequence
             return result
         except (RemoteError, TimeoutError) as error:
+            outcome = 'expired' if isinstance(error, TimeoutError) else getattr(error, 'reason', None) or 'rejected'
             raise CommandRejected(
-                str(error) or "command acknowledgement expired"
+                str(error) or "command acknowledgement expired",
+                reason='expired' if isinstance(error, TimeoutError) else getattr(error, 'reason', None)
             ) from error
+        finally:
+            self.command_timings.append(dict(elapsed_ms=(time.monotonic_ns()-started)/1e6,
+                remaining_ms=(envelope.deadline_ns-started)/1e6, outcome=outcome))
 
     async def _safe(self, _):
-        if self.owns and self.manual:
+        # Streaming navigation envelopes already expire at the actuator. A
+        # delayed client-side release would insert a NEW zero after a newer
+        # velocity and consume the next command's delivery budget.
+        if self.channel == 'manual' and self.owns and self.manual:
             await self.stop()
 
     async def drive(self, command, *, ttl=0.25):

@@ -2,13 +2,13 @@
 
 `MappingFactory`（便捷入口 `rsim.drivers.Mapper`）将 Super-LIO 与 RTAB-Map 组装为共享 provider；`load_mapper()` 从 YAML 创建同一个组件。**几何来自 Super-LIO 去畸变后的激光点，D435 提供 RGB 上色及视觉特征，建图不使用相机深度流。** RTAB-Map 接收匹配的 RGB、激光点云和里程计，默认将激光投影为视觉特征深度，以视觉匹配和激光 ICP 验证回环，再优化关键帧位姿。可选独立 EKF 融合轮速、底盘陀螺和二维扫描位姿，作为 RTAB 的局部里程计；不将这些约束塞入 Super-LIO。该组件只读设备，不创建速度写端。
 
-默认只订阅已经运行的硬件 ROS2 话题。相机/雷达由其所在机器的硬件脚本独立启动；建图服务只启动 Super-LIO、RTAB-Map 和可选里程计算法。应用入口 `python -m rsim.apps.mapping_service` 不允许自动启动硬件或 SSH 连接；脚本、配方与查看器见[独立启动说明](bringup.md)。低层 `drivers.Mapper(start_drivers=True)` 保留为显式硬件实验接口。
+默认只订阅已经运行的硬件 ROS2 话题。相机/雷达由其所在机器的硬件脚本独立启动；建图服务只启动 Super-LIO、RTAB-Map 和可选里程计算法。应用入口 `python -m rsim.apps.mapping_service` 不允许自动启动硬件或 SSH 连接；脚本、配方与查看器见[独立启动说明](bringup.md)。所有工厂入口均只组装算法，硬件生命周期由独立提供端持有。
 
 建图不订阅底盘控制会话或运动互锁状态。急停、防撞条拒绝速度命令本身不会关闭建图；只要硬件继续发布 IMU、激光和相机数据，建图仍可运行。若硬件断电、必要输入真正停更或算法失败，当前建图会话会报错结束，不自动续接一个可能已失去时间连续性的地图。
 
 RGB/激光配对、完整位姿图响应轮询、地图重建与存档分别由独立任务执行。较慢的地图重建不阻塞新的关键帧提交；超过同步等待期限的扫描被丢弃并计入 `expired_scans`。建图服务自身只读取 pose/status，地图客户端按需订阅 map/rgb_map。
 
-原生 ROS2 模式下，Super-LIO 直接订阅配置的 IMU 话题，积分输入不经过 Python 的解码/重发；ROS1 或录制输入仍使用时间对齐后的中继。Python 接入保留有界的顺序消息队列并批量处理，以应对批量到达，避免只取最新帧而丢掉中间样本；状态中的 `source_queue_drops` 与 `max_source_gap_s` 分别记录 Python 接入队列丢帧和该接入观察到的源时间戳间隔。独立建图 CLI 默认将子进程的 BLAS 线程数设为1，可用 `--blas-threads` 调整，以减少矩阵运算和高频传感器任务的线程竞争。
+原生 ROS2 输入由 `ROS2TopicFactory.build(ros=...)` 创建，一次订阅、解码后提供正式 Signal。Super-LIO 可直接订阅未变换的本地 ROS IMU 源；共享或回放 Signal 由 LIO 输入适配器发布到专用话题。建图接入层不再发布轮速、扫描或 RGB 中间话题。Python 接入按源时间顺序批量处理消息；原生 IMU 接收队列最多保留 32 条，溢出时丢弃最旧消息，避免启动或负载积压造成持续数秒的延迟。接收队列与已处理帧的查询历史容量分别管理。状态中的 `source_queue_drops` 记录 Python 队列丢帧，`max_source_gap_s` 记录观察到的源时间戳间隔；前者不包含 DDS 接收队列在回调前丢弃的消息。独立建图 CLI 默认将子进程的 BLAS 线程数设为1，可用 `--blas-threads` 调整，以减少矩阵运算和高频传感器任务的线程竞争。
 
 排查退出时查看本次输出目录中的 `provider.log`、`lio.log`、`rtabmap.log`；运行期失败还会保存 `failure.json`，包含最后收到的输入年龄、队列与图响应状态。`provider.log` 保留子进程原始异常和调用栈，不随共享内存清理而删除。终端错误也保留底层异常链。
 
@@ -17,13 +17,12 @@ RGB/激光配对、完整位姿图响应轮询、地图重建与存档分别由�
 ```mermaid
 flowchart LR
     L[Seyond 逐点时间点云] --> I[时钟映射 / 点云格式转换]
-    C[底盘 IMU 原生 ROS 信号] --> I
-    C1[可选旧 ROS1 底盘] --> B[SSH 兼容桥]
-    B --> I
+    C[ROS2Topic IMU Signal] --> F
+    CR[原始 ROS IMU] --> S
     I --> S[Super-LIO]
     S --> O[去畸变扫描 + 扫描末端位姿]
     S --> H[高频预测位姿]
-    D[D435 RGB + 内参 + TF] --> J[时间匹配 / 运动补偿 / 投影上色]
+    D[ROS2Topic RGB / 内参 Signal + TF] --> J[时间匹配 / 运动补偿 / 投影上色]
     O --> J
     H --> J
     W[轮速 + 完整姿态 IMU] --> F[独立 Odometry / robot_localization EKF]
@@ -169,59 +168,70 @@ RTAB-Map 使用 [rtabmap_ros](https://github.com/introlab/rtabmap_ros/tree/ros2)
 
 ## 配置组装
 
-将下面结构保存为本地 YAML；替换设备连接和**实测外参**。`geometry_file` 指向包含 `sensor_params.rgb` 与 `sensor_params.lidar3d` 的参考配置，路径相对当前 YAML。其 `position` 单位米、`rotation` 为 xyz Euler 度，父系为 `base_footprint`。显式 `mounts.body_camera/body_lidar` 可覆盖参考值，也可省略 `geometry_file` 并完整提供三个 mount。
+将下面结构保存为本地 YAML；话题引用使用统一的 `sources`，`mounts` 必须填写实测外参。硬件 ROS 参数放在独立启动配置。完整模板见 [mapping_topics.example.yaml](../examples/mapping/mapping_topics.example.yaml)。
 
 ```yaml
 mapping:
   name: mapping
-  geometry_file: geometry.yaml
   database: ../assets/mapping/session/rtabmap.db
-  lidar_ip: LIDAR_HOST
-  connection:
-    host: CHASSIS_SSH_ALIAS
-    python: python2
-    setup: [REMOTE_ROS_SETUP, REMOTE_ROBOT_SETUP]
+  sources:
+    imu: {kind: ros_topic, topic: /rsim/chassis/imu/data, history: 512}
+    wheel: {kind: ros_topic, topic: /rsim/chassis/odom}
+    scan: {kind: ros_topic, topic: /rsim/chassis/scan}
+    lidar: {kind: ros_topic, topic: /iv_points, clock: device:seyond, reliability: reliable}
+    camera: {kind: ros_topic, topic: /rsim/d435/color/image_raw}
+    camera_info: {kind: ros_topic, topic: /rsim/d435/color/camera_info}
   mounts:
-    body_imu:
-      translation: [0.0, 0.0, 0.0]  # 示例值，替换为已确认的安装位置
-      rotation: [0.0, 0.0, 0.0, 1.0]  # xyzw，必须确认轴向
-      wrd_frame: base_footprint
-      ego_frame: imu_frame
-  topics:
-    imu: /imu_data
-    odom: /odom_raw
-    scan: /scan
-  allow_estimated_timing: true  # 显式接受接收时刻估计，仅作原型验证
+    body_imu: {position: [0, 0, 0], rotation: [0, 0, 0, 1], wrd_frame: base_footprint, ego_frame: imu_frame}
+    body_lidar: {position: [0, 0, 0], rotation: [0, 0, 0, 1], wrd_frame: base_footprint, ego_frame: lidar3d}
+    body_camera: {position: [0, 0, 0], rotation: [0, 0, 0, 1], wrd_frame: base_footprint, ego_frame: d435_link}
   timing:
-    lidar: {samples: 20}
-    chassis: {samples: 100}
-  camera_parameters:
-    rgb_camera.color_profile: 640x480x15
-  lidar_parameters: {}
+    lidar: {offset_s: 0.0}  # 替换为实测设备时钟到 ROS system 的偏移
   lio_parameters:
     lio.sensor.voxel_fliter_size: 0.15
   rtabmap_parameters:
     Icp/VoxelSize: '0.15'
-    Icp/MaxCorrespondenceDistance: '0.5'
   map_options:
     resolution: 0.05
-    keyframe_hz: 2.0
-    adaptive_keyframes:
-      min_hz: 0.1
-      linear_speed_m_s: 0.3
-      angular_speed_rad_s: 0.5
-      window_s: 0.5
-      linear_deadband_m_s: 0.01
-      angular_deadband_rad_s: 0.02
+    keyframe_hz: 1.0
     max_rgb_dt_s: 0.06
-    occlusion_cell: 2
-    occlusion_tolerance_m: 0.05
   cloud_filter: {min_range: 0.3, max_range: 50.0, stride: 1}
 ```
 
-各 `*_parameters` 字典均直接覆盖对应原生节点的参数，不设参数白名单；参数类型按上游要求，RTAB-Map 核心参数通常为字符串。其含 `/` 的名称经生成的 ROS YAML 参数文件传入，避免 CLI lexer 限制。数据库目录内同时保存原生节点日志和该参数文件。改变 frame、topic、相机名称或 LIO 点云类型等连接参数时，也必须使图中其他节点保持一致。
+原生引用还可配置 `hz`、`queue_size`、`batch_size`、`reliability`。IMU 默认以 500 Hz 调度、队列/批量容量32；其他源默认队列2、批量1，点云队列4且使用可靠传输。历史容量独立配置，不决定接收积压长度。Seyond 点云默认时钟为 `device:seyond`；ROS 消息容器本身不意味着时间已在主机时钟域。声明的 IMU frame 必须匹配安装外参；适配器不会偷偷改写 frame 标签。
 
-函数形式为 `rsim.drivers.Mapper(connection=..., lidar_ip=..., mounts=..., database=..., ...)`，关键字与 YAML `mapping` 内一致，`geometry_file` 仅由配置加载器处理。同名 provider 的配置必须一致；冲突会拒绝启动，不会悄悄复用另一组外参或数据库。
+同一运行图可注入已有源，使定位、建图、记录共享同一 Signal：
+
+```python
+from rsim.drivers import ROS2TopicFactory, MappingFactory
+from rsim.adapters.ros2 import RosContext
+
+ros = RosContext(max_callbacks=8)
+imu = ROS2TopicFactory("/rsim/chassis/imu/data", "imu", history=512).build(ros=ros)
+mapper = MappingFactory.from_config(config_path).build(sources={"imu": imu.imu})
+# 把 imu.imu 同时登记为记录器/其他组件的 inputs；统一交给 Runtime 管生命周期。
+```
+
+跨进程先独立启动 `ROS2TopicFactory(...).shared()` 提供端，消费者用 `devices.ROS2Topic` 或纯数据引用连接；建图消费者不会隐式启动共享提供端。例如已启动历史容量512的 IMU 提供端时：
+
+```yaml
+sources:
+  imu:
+    kind: shared_device
+    key: ros2-topic:imu:/rsim/chassis/imu/data
+    interface_version: ros2-topic-ports-v1
+    port: imu
+    clock: ros:system
+    history: 512
+```
+
+`build(sources=...)` 也接受回放组件的正式 Signal，RGB 和标定需成对提供。同一图中的源共用一个 RosContext，跨进程源通过 RSim 传输导入；帧的采样时间和接收时间均保留。RGB缓冲共享像素数据，只在原生 RTAB 接收关键帧时编码成 ROS Image；Seyond 点云的逐点时间转换属于 Super-LIO 的输入边界。
+
+已移除建图的 `connection`、`start_drivers`、`lidar_ip`、`camera_parameters`、`lidar_parameters`、`geometry_file`、`topics`、`timing.chassis` 和 `build(input_source=...)`。旧配置会明确报错；将话题迁到 `sources`，外参展开到 `mounts`，ROS 命令迁到独立硬件启动 YAML。需要接入其他协议时，先由独立适配组件输出符合约定的 Signal。
+
+各 `*_parameters` 字典用于覆盖对应原生节点的算法参数；参数类型按上游要求，RTAB-Map 核心参数通常为字符串。其含 `/` 的名称经生成的 ROS YAML 参数文件传入，避免 CLI lexer 限制。数据库目录内同时保存原生节点日志和该参数文件。Super-LIO 的输入话题和可靠传输由源图决定，冲突的 `lio.ros.lidar_topic`、`lio.ros.imu_topic`、`lio.ros.reliable_lidar` 会被拒绝；应通过 `sources` 改变输入。改变坐标系或 LIO 点云类型等其他连接参数时，也必须使图中其他节点保持一致。
+
+函数形式为 `rsim.drivers.Mapper(sources=..., mounts=..., database=..., ...)`，关键字与 YAML `mapping` 内一致。同名 provider 的配置必须一致；冲突会拒绝启动，不会悄悄复用另一组外参或数据库。
 
 `body_camera` 对应 RealSense 的 `camera_link`，**不是光学帧**。彩色光学轴由驱动 TF 提供，不能把同一组 Euler 值重复应用于光学帧。所有 mount 必须是 parent=`base_footprint` 的 SE(3) graphmap Pose。Seyond 设置 `coordinate_mode=3`，使用 X 前/Y 左/Z 上。外置 IMU 未知外参不能用单位旋转冒充标定；该原型直接选择底盘 IMU 输入。
 
@@ -252,7 +262,7 @@ hz = min_hz + (keyframe_hz - min_hz) * u
 ## 时间、位姿与数据共享
 
 - 保留 Seyond 每点绝对时间，转换为按时间排序的 `x/y/z/intensity/time`，其中 `time` 为相对扫描开始的秒数。Super-LIO 的 `lidar_type=3` 仅用于选择这一布局，不代表硬件型号变成 Velodyne。
-- 用显式 `timing.lidar.offset_s`、`timing.chassis.offset_s` 将源时间变换到主机 ROS system 时间。没有已测偏移时必须设置 `allow_estimated_timing=true`；此时取预热样本的最小接收延迟估计固定偏移，之后冻结。它包含未知传输延迟，不等价于硬件同步，也不修正长期频率漂移。时间回退/重复会报错，不能跨设备重启继续同一会话。
+- ROS IMU/轮速/扫描使用原始整数纳秒时间，要求主机时钟同步。用显式 `timing.lidar.offset_s` 转换激光设备时间；非 ROS 相机时钟还要求实测 `timing.camera.offset_s`。激光没有已测偏移时必须设置 `allow_estimated_timing=true`；此时取预热样本的最小接收延迟估计固定偏移，之后冻结。它包含未知传输延迟，不等价于硬件同步，也不修正长期频率漂移。时间回退/重复会报错，不能跨设备重启继续同一会话。
 - 使用 PTP 时先核实设备实际输出的时间尺度：若点时间已经是主机 UTC，雷达 `offset_s` 取 `0`；若输出 PTP/TAI，则取已核实的 `-currentUtcOffset`。不能因为 PTP 已锁定就假设 ROS 消息已转为 UTC，也不能再按接收时刻估计雷达偏移。偏移作用于扫描绝对起点，逐点相对时间不变；传输积压仍表现为采样延迟。部署与验收见 [PTP 时钟同步](time-sync.md)。
 - Super-LIO 外参为 `T_imu_lidar = inverse(T_base_imu) * T_base_lidar`。其原生输出描述 IMU，适配器转换为 LIO 局部 `T_lio_base`，用于扫描到 RGB 时刻的短时补偿。启用融合后，RTAB 的 `T_odom_base` 与公开局部位姿来自独立 EKF；两条轨迹不可混用。默认 frame 为 `mapping_map / mapping_odom / base_footprint`。全局 pose 可以因回环修正而跳变，建图位姿不是实时控制反馈；控制仍需独立的新鲜反馈及命令有效期。
 - 选择扫描末端前后最近的 RGB，要求时间差不超过 `max_rgb_dt_s`。用带双边时间包围的位姿插值（旋转 Slerp），将扫描补偿到 RGB 时刻的 base；缺少可用姿态时不静默外推。扫描、RGB、CameraInfo 与插值后的 RTAB-Map 里程计采用同一原始 RGB 时间戳，以精确同步输入。等待使用接收后的 `max_wait_s`（默认5秒），不会因样本本身已滞后而立即丢弃；超过插值样本间隙上限仍拒绝。
@@ -271,7 +281,7 @@ hz = min_hz + (keyframe_hz - min_hz) * u
 
 排查去畸变或 IMU 积分问题时，需要记录进入算法的逐点计时激光、IMU、彩色图像、CameraInfo 和静态 TF；已去畸变的关键帧档案不能代替这些输入。校正里程计和原子 CloudPose 可同时记录，用于比较重放结果，但不能作为重放时的算法输入。
 
-底层组装函数 `rsim.drivers.mapping.mapping_graph(..., input_source=component)` 支持替换输入组件并复用同一套 Super-LIO、RTAB-Map、上色及 GraphMap 后端。输入组件须声明 RosContext 依赖，并提供 `.ros`、匹配组装名称的 `.prefix` 和 `diagnostics()`；它发布该前缀下的 `lidar`、`imu`、相机彩色图像及标定，并提供所需静态 TF。此模式不创建相机、雷达或 SSH 驱动，实时 provider 的默认行为不变。
+使用 `MappingFactory.build(sources={...})` 注入重放组件的命名 Signal，可复用同一套 Super-LIO、RTAB-Map、上色及 GraphMap 后端。端口要求与实时源一致：激光为保留逐点时间的 PointCloud，图像为 Image，IMU、轮里程计、扫描及 CameraInfo 为相应的数据字典；图像与标定需成对注入。重放组件通过 `inputs` 纳入 Runtime，由原生算法边界适配器完成必要的 ROS 发布和静态 TF 装配，不再要求重放器实现建图专用的 ROS 话题前缀或诊断接口。
 
 当前后端报告 ROS system 采样时间与当前时刻的差，同时按单调接收时间检查处理是否持续前进。重放历史输入时，应对各设备时间戳施加同一个已记录的平移，保持相对采样时间和逐点时间不变，并按录制节奏发布；不要修改采样间隔来消除传输延迟。应保存时间平移、消息数、发布迟到量与原始采集配置。输入消息数一致不保证算法结果一致，还需按源时间配对比较重新计算的轨迹。
 
@@ -279,10 +289,10 @@ hz = min_hz + (keyframe_hz - min_hz) * u
 
 ## 示例与验证边界
 
-[Notebook](../examples/mapping/mapping.ipynb) 在现有事件循环中 `await capture(...)`，使用 [示例模块](../examples/mapping/mapping.py) 读取本地配置，每次创建根 `assets/mapping/` 下的会话目录；保存数据库、激光档案、graphmap 视图、PLY、NumPy 点云、轨迹和 JSON 报告，并演示绑定特征及查找来源。设置 `RSIM_MAPPING_CONFIG` 为本地 YAML 路径后执行。脚本入口：
+[Notebook](../examples/mapping/mapping.ipynb) 在现有事件循环中 `await capture(...)`，使用 [示例模块](../examples/mapping/mapping.py) 读取本地配置，每次创建根 `assets/mapping/` 下的会话目录；保存数据库、激光档案、graphmap 视图、PLY、NumPy 点云、轨迹和 JSON 报告，并演示绑定特征及查找来源。在 Notebook 的 `CONFIG` 中选择 `configs/mapping/topics.yaml`，先独立启动建图服务，再连接已有服务采集。脚本入口：
 
 ```bash
-python -m examples.mapping.mapping mapping.yaml --seconds 30 --plot
+python -m examples.mapping.mapping configs/mapping/topics.yaml --connect --seconds 30 --plot
 ```
 
 绘图统一使用 `scipykit.mtp_initializer`。只读静态采集可验证接入、配对、地图导出和共享；重复观察也能验证自动闭环约束进入图并触发索引更新，但不能据此证明移动轨迹的闭环精度、去畸变精度或长期漂移。移动建图前需要验证时钟同步与外参，并保持启动阶段静止以估计重力/陀螺零偏。
@@ -295,11 +305,13 @@ python -m examples.mapping.mapping mapping.yaml --seconds 30 --plot
 
 融合现在复用独立的 `drivers.Odometry`，与底盘控制使用同一套轮速＋完整姿态 IMU＋可选扫描算法。轮速只融合 body 速度，IMU 用完整姿态去除重力并融合相对 yaw、yaw 角速度和前向加速度；扫描提供 XY/yaw 位置观测。各输入保持自身采样时刻，原生 `robot_localization` 回溯处理迟到扫描，输出跟随较新的轮速/IMU。坐标原点按本次会话建立，启动时应保持静止。接口、噪声配置、安装与平面运动限制见 [里程计说明](odometry.md)。
 
+扫描里程计、BodyIMU 与 EKF 适配器直接声明源 Signal 为 `inputs`，不经过建图接入器的复制输出。未变换数据保留原始 Frame、sample_id 与时间戳；安装变换、去重力等计算产生新的输出端口。原生 ICP/EKF 所需的处理后消息仍由各自适配器发布。
+
 `fusion_parameters` 覆盖原生 EKF 参数，默认 50 Hz、`smooth_lagged_data=true`、3 秒历史、`sensor_timeout=0.2`，关闭预测到当前墙钟和全局 TF 发布。坐标、输入掩码与话题属于组件契约，不能冲突覆盖。轮速或 IMU 源采样年龄超过 0.3 秒后，适配器停止刷新公开位姿，不能用外推掩盖断流。滤波器不会重新发布全部历史位姿；已经提交的历史关键帧仍由 RTAB 图优化修正。
 
 `status.fusion` 报告各输入计数、无效观测、输入与位姿年龄。`status.mapping.mapping_lag_s` 为最后关键帧采样时刻距当前的时间。默认扫描/图像缓冲容量为128/300，`map_options.max_wait_s`、`scan_capacity`、`image_capacity` 可按预期延迟与内存预算调整。
 
-本机原生 ROS 底盘省略 `connection`，配置 `topics.imu`、`topics.odom`、`topics.scan`，chassis 时钟偏移为零。输入通过本地 `RosSensor` 读取；保留 `connection` 时使用 ROS1 桥。两者都不在内部创建 ROS2Topic/SharedSensor 数据中继。
+本地订阅与跨进程共享使用同一来源契约，区别只在装配与部署方式。`sources` 不持有控制权，也不启动底盘硬件。性能测量方法见 [性能说明](performance.md)。
 
 ## RTAB 视觉与激光回环
 

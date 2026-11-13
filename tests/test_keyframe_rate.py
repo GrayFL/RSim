@@ -1,4 +1,5 @@
 """Motion-dependent mapping throughput, without hardware or native processes."""
+from rsim.core import Component
 import asyncio
 import math
 import time
@@ -85,7 +86,7 @@ def make_io(*, adaptive=True):
         return xyz, np.array([[1, 2, 3, 255]], np.uint8), np.array([[0, 0]], np.int32)
     io = LaserMappingIO(ledger=MapLedger(), pose_history=history, keyframe_type=None,
         camera_type=PinholeCamera, colorize=colorize, T_base_imu=Pose(wrd_frame='base', ego_frame='imu'),
-        camera_prefix='/camera', keyframe_hz=1., rate_policy=policy)
+        camera=Component().signal('image', clock='ros:system'), camera_info=Component().signal('info', clock='ros:system'), keyframe_hz=1., rate_policy=policy)
     io.info = CameraInfo(width=1, height=1, k=[1., 0., 0., 0., 1., 0., 0., 0., 1.])
     io.info.header.frame_id = 'optical'
     io.optical = Pose(wrd_frame='base', ego_frame='optical')
@@ -108,7 +109,9 @@ def packet(stamp):
     cloud.header.stamp = image.header.stamp
     native_pose = ROSPose()
     native_pose.orientation.w = 1.
-    return SimpleNamespace(cloud=cloud, pose=native_pose), image
+    from rsim.core import Frame
+    from rsim.adapters.ros2.conversions import image_array
+    return SimpleNamespace(cloud=cloud, pose=native_pose), Frame(image_array(image), stamp, 'ros:system', stamp, 1)
 
 
 async def feed(io, trajectory, seconds=20):
@@ -178,7 +181,7 @@ def test_rgb_pairing_cannot_exceed_cap_and_a_skipped_queue_is_drained():
             io.scans.append((scan, time.monotonic()))
             io.image(image)
         # Keep the newest RGB at the tail for the wait-for-RGB check.
-        io.images = type(io.images)(sorted(io.images, key=stamp_ns), maxlen=300)
+        io.images = type(io.images)(sorted(io.images, key=lambda f: f.stamp_ns), maxlen=300)
         await io.submit_scan()
         assert not io.scans
         assert len(submitted) == 1

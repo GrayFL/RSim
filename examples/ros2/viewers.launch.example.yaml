@@ -1,0 +1,8 @@
+schema_version: 1
+environment:
+  ROS_DOMAIN_ID: "0"
+  # RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+  # FASTRTPS_DEFAULT_PROFILES_FILE: "${CONFIG_DIR}/../network/viewers.fastdds.xml"
+commands:
+  rqt: [rqt]
+  rviz: [rviz2]

@@ -101,6 +101,8 @@ async with Runtime(analysis.pose, drive, placement={
 | 同 host 跨进程 | DDSChannel / SharedMemoryChannel | DDS 描述信息 + SharedStore / mmap |
 | 跨主机 ROS1 adapter | SSH topic 协议 | 序列化消息内容，主机解码 |
 
+建图接入也是同一原则：ROS2TopicFactory 提供源 Signal，扫描里程计、IMU 安装变换、建图和记录按端口复用；建图接入器不再复制 IMU/轮速/扫描输出。ROS 消息只在原生 ICP、EKF、Super-LIO、RTAB-Map 的实际输入边界生成。跨进程时使用已声明的共享提供端，不通过额外的业务 ROS 中间话题连接 Python 组件。
+
 部署计划分别计算 ActiveComponents 与 DemandedPorts。Signal 根只请求自身，Component 根展开公开输出，inputs 精确请求输入端口；资源 dependencies 与显式 placement 不增加需求。CommandSink 根和 command targets 显式请求写端口。未绑定远端端口抛 `PortNotBound`，本地已启动的其他输出仍可读取。`Component.expose()` 建立公开别名并沿用真实 producer，不轮询或复制历史。
 
 部署计划只在需要跨边界的输出安装 materialization。内部 Component/Signal 不自动产生共享文件；多输出组件仍只计算一次。一个共享 allocator 复用同一普通数组的首次发布，多个读者映射相同 inode，原路径仍存在的完整只读 memmap 转发使用硬链接。明确需要直接共享分配时可以使用 `allocate()`；现有工厂式 ProcessSensor 为其安装 worker store，普通本地分配保持 NumPy 数组。
@@ -128,6 +130,6 @@ DDS 只序列化 JSON 描述信息，数组不经过 DDS payload 序列化；ROS
 - 优先用 Runtime placement 移动既有组件；ProcessSensor 仍支持旧单输出工厂及嵌套，SharedSensor 保留独立环境的共享源租约。
 - ROS1 兼容协议升级为 v2，主机与远端脚本必须一起更新；v1 缺少 deadline/epoch 校验会被拒绝握手。
 
-可运行的多输出、同图两种部署和模拟控制见 [components.py](../examples/components/components.py) 与 [Notebook](../examples/components/components.ipynb)。原需求说明保留在 [重构文档](重构文档.md)。
+可运行的多输出、同图两种部署和模拟控制见 [components.py](../examples/components/components.py) 与 [Notebook](../examples/components/components.ipynb)。
 
-多环境多端口协议、按需端点与租约的使用方法见 [多端口共享](shared-components.md)；设计依据保留在 [重构文档 v2](重构文档v2.md)。
+多环境多端口协议、按需端点与租约的使用方法见 [多端口共享](shared-components.md)。

@@ -53,7 +53,7 @@ def spawned_build(recipe, queue):
         imu={'topic': '/imu', 'port': '/dev/imu-test', 'start_driver': True}, imu_mount=IMU_MOUNT,
         scan={'topic': '/scan', 'port': '/dev/scan-test', 'start_driver': True,
               'filter': {'topic': '/scan-filtered', 'angle_masks': [[-1., -.5]]}},
-        scan_mount=SCAN_MOUNT, estimator='scan_imu'),
+        scan_mount=SCAN_MOUNT, mode='EKF_ICP', feedback='ekf_icp'),
     MappingFactory(database='/tmp/rsim-unopened-test.db', mounts=MAP_MOUNTS, timing={'lidar': {'offset_s': 0.}}, history=7)])
 def test_factory_spawn_build_and_complete_local_spec(tmp_path, recipe):
     recipe = replace(recipe, directory=str(tmp_path / 'not-created'))
@@ -258,7 +258,7 @@ def test_topic_factory_rejects_hardware_and_invalid_permission(settings):
 def test_topic_graph_contains_no_hardware_owner_and_one_ros_context(tmp_path):
     from rsim.adapters.ros2 import Driver, RosContext
     recipe = TopicChassisFactory(stm32={}, imu={'topic': '/imu'}, imu_mount=IMU_MOUNT,
-        scan={'topic': '/scan'}, scan_mount=SCAN_MOUNT, estimator='scan_imu', directory=str(tmp_path / 'logs'))
+        scan={'topic': '/scan'}, scan_mount=SCAN_MOUNT, mode='EKF_ICP', feedback='ekf_icp', directory=str(tmp_path / 'logs'))
     graph = recipe.build()
     nodes = graph_components(graph)
     assert {node.package for node in nodes if isinstance(node, Driver)} == {'robot_localization', 'rtabmap_odom'}
@@ -346,7 +346,7 @@ def test_native_shared_composite_forwards_original_envelope_and_service_reuses_o
                                ports=recipe._specs(), interface_version=recipe.INTERFACE_VERSION)
     client = recipe.device(key=key)
     service = recipe.service(source=client)
-    assert service.controller.velocity is client.velocity
+    assert service.actuator is client.velocity
     assert service.controller.pose._target is client.pose
 
     async def run():
@@ -375,7 +375,7 @@ def test_native_rejects_two_injected_ros_contexts():
 
 def test_native_scan_estimator_consumes_the_injected_wheel_and_scan_sources():
     recipe = NativeChassisFactory(stm32={'start_driver': False}, imu={'topic': '/imu'},
-        imu_mount=IMU_MOUNT, scan={'topic': '/scan'}, scan_mount=SCAN_MOUNT, estimator='scan_imu')
+        imu_mount=IMU_MOUNT, scan={'topic': '/scan'}, scan_mount=SCAN_MOUNT, mode='EKF_ICP', feedback='ekf_icp')
     chassis = LocalMotor()
     source = Component()
     imu = source.signal('imu', clock='ros:system')
@@ -395,32 +395,28 @@ def mapping_recipe(tmp_path, **settings):
 
 
 def test_mapping_config_snapshot_digest_and_relative_user_assets(tmp_path, monkeypatch):
-    geometry = tmp_path / 'geometry.yaml'
-    geometry.write_text('sensor_params:\n  lidar3d: {position: [0, 0, 1], rotation: [0, 0, 0]}\n'
-                        '  rgb: {position: [0, 0, 0], rotation: [0, 0, 0]}\n')
+    import yaml
     config = tmp_path / 'mapping.yaml'
-    config.write_text('schema_version: 1\nmapping:\n  name: test\n  database: data/map.db\n'
-        '  directory: logs\n  geometry_file: geometry.yaml\n  timing: {lidar: {offset_s: 0.0}}\n'
-        '  mounts: {body_imu: {wrd_frame: base_footprint, ego_frame: imu}}\n')
+    settings = dict(name='test', database='data/map.db', directory='logs',
+                    timing={'lidar': {'offset_s': 0.}}, mounts=MAP_MOUNTS)
+    config.write_text(yaml.safe_dump({'schema_version': 1, 'mapping': settings}))
     monkeypatch.chdir('/')
     recipe = MappingFactory.from_config(config)
     assert recipe.database == str(tmp_path / 'data' / 'map.db')
     assert recipe.directory == str(tmp_path / 'logs')
-    assert recipe.geometry_file == str(geometry)
     graph = recipe.build()
     assert not (tmp_path / 'data').exists() and not Path(recipe.directory).exists()
     assert set(graph.outputs) == set(recipe.port_specs())
     assert recipe.fingerprint() == replace(recipe, directory=str(tmp_path / 'different')).fingerprint()
-    geometry.write_text(geometry.read_text() + '# changed revision\n')
-    with pytest.raises(ValueError, match='resource changed'):
-        recipe.build()
-    assert geometry.exists()
+    settings['mounts'] = {}
+    assert set(recipe.mounts) == set(MAP_MOUNTS)  # Immutable local configuration snapshot.
+
 
 
 @pytest.mark.parametrize('settings', [dict(history=0), dict(schema_version=2), dict(database_policy='reuse'),
-    dict(topics={'typo': '/imu'}), dict(map_options={'misspelled': 2}), dict(cloud_filter={'stride': True}),
+    dict(sources={'typo': {'kind': 'ros_topic', 'topic': '/imu'}}), dict(map_options={'misspelled': 2}), dict(cloud_filter={'stride': True}),
     dict(rtabmap_parameters={'database_path': '/another.db'}), dict(map_options={'keyframe_hz': 0}),
-    dict(sources={'lidar': {'kind': 'ros_topic', 'topic': '/cloud'}}),
+    dict(sources={'lidar': {'kind': 'ros_topic', 'topic': '/cloud', 'queue_size': 0}}),
     dict(sources={'camera': {'kind': 'shared_device', 'key': 'c', 'interface_version': 'c-v1'}})])
 def test_mapping_rejects_invalid_or_ambiguous_configuration(tmp_path, settings):
     with pytest.raises((ValueError, TypeError)):
@@ -440,7 +436,8 @@ def test_mapping_reconstructs_explicit_device_refs_without_launching_owners(tmp_
     assert {d.component_key for d in devices} == {'existing:' + name for name in refs}
     assert all(not hasattr(d, 'factory') for d in devices)
     assert all(port.history_size == 11 for port in graph.outputs.values())
-    assert graph.mapping.camera_prefix == '/rsim/mapping/inputs/camera'
+    assert graph.mapping.camera is graph.ingress.sources['camera']
+    assert graph.mapping.camera_info is graph.ingress.sources['camera_info']
     lio = next(c for c in nodes if getattr(c, 'package', None) == 'super_lio')
     assert lio.parameters['lio.ros.imu_topic'] == '/rsim/mapping/imu'
     assert not Path(recipe.database).parent.exists()
@@ -462,8 +459,8 @@ def test_mapping_preserves_device_clocks_for_existing_sensor_providers(tmp_path)
     recipe = MappingFactory(database=str(tmp_path / 'map.db'), mounts=MAP_MOUNTS, sources=refs,
         timing={'lidar': {'offset_s': .2}, 'camera': {'offset_s': .1}})
     graph = recipe.build()
-    assert graph.ingress.extra_sources['lidar'].clock == 'device:robin:front'
-    assert graph.ingress.extra_sources['camera'].clock == 'device:d435:serial'
+    assert graph.ingress.sources['lidar'].clock == 'device:robin:front'
+    assert graph.ingress.sources['camera'].clock == 'device:d435:serial'
     assert graph.ingress.camera_offset_ns == 100_000_000
     sensors = [node for node in graph_components(graph) if isinstance(node, SharedSensor)]
     assert {node.source_key for node in sensors} == {'robin:front', 'd435:serial'}
@@ -477,7 +474,7 @@ def test_mapping_reuses_injected_inputs_and_ros_owner(tmp_path):
     recipe = mapping_recipe(tmp_path)
     graph = recipe.build(sources={'imu': imu.imu})
     assert graph.ros is ros
-    assert graph.ingress.remote['imu'] is imu.imu
+    assert graph.ingress.sources['imu'] is imu.imu
     assert len([node for node in graph_components(graph) if isinstance(node, RosContext)]) == 1
     with pytest.raises(ValueError, match='one RosContext'):
         recipe.build(ros=RosContext(), sources={'imu': imu.imu})
@@ -584,7 +581,8 @@ def test_mapping_shared_lidar_branch_preserves_points_and_reception_time(tmp_pat
     from rsim.adapters.ros2.mapping_input import rgb_message_fields, timed_points
     source = Component()
     points = source.signal('points', clock='device:robin:front')
-    graph = mapping_recipe(tmp_path).build(sources={'lidar': points})
+    signals = {name: source.signal(name, clock='ros:system') for name in ('imu', 'wheel', 'scan', 'camera', 'camera_info')}
+    graph = mapping_recipe(tmp_path).build(sources=dict(signals, lidar=points))
     data = np.zeros(40, dtype=[(name, 'f4') for name in ('x', 'y', 'z', 'intensity')] + [('timestamp', 'f8')])
     data['x'] = 1
     data['timestamp'] = np.linspace(100., 100.1, len(data))
@@ -592,10 +590,10 @@ def test_mapping_shared_lidar_branch_preserves_points_and_reception_time(tmp_pat
     async def run():
         async with Runtime(source):
             await points.publish(payload, stamp_ns=100_100_000_000, clock=points.clock, received_ns=200_000_000_000)
-            await graph.ingress.shared_inputs()
-            sample, received = graph.ingress.pending.popleft()
-            assert sample is payload and received == 200.
-            converted, start, end = timed_points(sample.points)
+            await graph.ingress.update()
+            sample = graph.ingress.pending.popleft()
+            assert sample.data is payload and sample.received_ns == 200_000_000_000
+            converted, start, end = timed_points(sample.data.points)
             assert (start, end) == (100., 100.1)
             assert converted['time'][-1] == pytest.approx(.1)
     asyncio.run(run())

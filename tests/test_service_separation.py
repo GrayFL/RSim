@@ -78,7 +78,7 @@ def test_mapping_application_rejects_hardware_recipes(tmp_path):
     for field in ('start_drivers', 'connection'):
         path=tmp_path/'mapping.yaml'
         path.write_text(yaml.safe_dump({'mapping': {field: True}}))
-        with pytest.raises(ValueError, match='start hardware separately'):
+        with pytest.raises(ValueError, match='unknown MappingFactory'):
             asyncio.run(run(SimpleNamespace(config=path, output=tmp_path/'out')))
         assert not (tmp_path/'out').exists()
 
@@ -104,7 +104,7 @@ def test_mapping_service_preserves_last_diagnostics_on_failure(tmp_path, monkeyp
             raise RuntimeError('graph response timed out')
 
     config = tmp_path/'config.yaml'
-    config.write_text('mapping: {}\n')
+    config.write_text((ROOT/'examples/mapping/mapping_topics.example.yaml').read_text())
     monkeypatch.setattr(mapping_service, 'load_mapper', lambda *a, **kw: FailedMapping())
     with pytest.raises(ComponentError):
         asyncio.run(mapping_service.run(SimpleNamespace(config=config, output=tmp_path/'sessions')))
@@ -132,12 +132,12 @@ def test_default_mapping_graph_has_no_hardware_owner(tmp_path):
         pending.extend(node.dependencies)
         pending.extend(signal.producer for signal in node.inputs)
     assert sorted(packages)==['rtabmap_slam','super_lio']
-    assert graph.ingress.topics['points']=='/iv_points'
-    assert graph.mapping.camera_prefix=='/rsim/d435'
+    assert graph.ingress.sources['lidar'].producer.topic=='/iv_points'
+    assert graph.mapping.camera.producer.topic=='/rsim/d435/color/image_raw'
     assert graph.mapping.rate_policy.history is graph.mapping.history
     assert graph.mapping.rate_policy.min_hz == .1
     assert graph.mapping.rate_policy.max_hz == graph.mapping.keyframe_hz == 1.
-    assert graph.ingress.topics['imu']=='/rsim/chassis/imu/data'
-    assert graph.ingress.topics['odom']=='/rsim/chassis/odom'
-    assert graph.ingress.remote['imu'].pending.maxlen == 512
+    assert graph.ingress.sources['imu'].producer.topic=='/rsim/chassis/imu/data'
+    assert graph.ingress.sources['wheel'].producer.topic=='/rsim/chassis/odom'
+    assert graph.ingress.sources['imu'].producer.pending.maxlen == 32
     assert lio.parameters['lio.ros.imu_topic'] == '/rsim/chassis/imu/data'

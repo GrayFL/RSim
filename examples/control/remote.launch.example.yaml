@@ -1,0 +1,30 @@
+# Copy to configs/launch/remote.yaml on the keyboard host.
+schema_version: 1
+environment:
+  RSIM_DDS_LOCAL_IP: "<client-host-ip>"
+  RSIM_DDS_PEER_IP: "<controller-host-ip>"
+  CYCLONEDDS_URI: "file://${RSIM_ROOT}/examples/control/cyclonedds.remote.xml"
+  # RSIM_DDS_EXTERNAL_IP: "<mapped-client-ip>"  # Only for a confirmed NAT mapping.
+commands:
+  main:
+    - python
+    - -m
+    - rsim.apps.keyboard_control
+    - --name
+    - chassis
+    - --domain
+    - "42"
+    - --input
+    - pygame
+    - --config
+    - "${CONFIG_DIR}/../control/keyboard.yaml"
+  command:
+    - python
+    - -m
+    - rsim.apps.chassis_command
+    - --name
+    - chassis
+    - --domain
+    - "42"
+# start_remote.sh adds --dry-run unless explicitly invoked with --live.
+# DISPLAY comes from the current WSLg or SSH session, not this shared template.

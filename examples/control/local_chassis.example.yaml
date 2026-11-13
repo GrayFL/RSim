@@ -1,4 +1,4 @@
-# Copy to a local configuration directory and fill in your serial identities.
+# Copy to configs/control/local_chassis.yaml and fill in your serial identities.
 chassis:
   port: /dev/serial/by-id/REPLACE_WITH_MOTOR_BOARD
   namespace: /rsim/chassis
@@ -12,7 +12,7 @@ imu:
   baudrate: 460800
   frame_id: hipnuc_imu
   history: 2048
-calibration: ../assets/local-chassis/planar-imu.json
+calibration: ../../assets/local-chassis/planar-imu.json
 control:
   command_ttl: 0.2
   pose_timeout: 0.3

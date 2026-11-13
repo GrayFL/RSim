@@ -1,0 +1,26 @@
+# Copy to configs/launch/camera.yaml. Native ROS arguments can follow the RSim ones.
+schema_version: 1
+environment:
+  ROS_DOMAIN_ID: "0"
+commands:
+  main:
+    - python
+    - -m
+    - rsim.drivers
+    - d435
+    - --backend
+    - cyclonedds
+    - --domain
+    - "0"
+    - --history
+    - "8"
+    - --stream
+    - color
+    - --color-profile
+    - 640x480x15
+    - --depth-profile
+    - 640x480x15
+    - --log-path
+    - "${RSIM_ROOT}/assets/bringup/camera/driver.log"
+    # - --serial
+    # - "your-camera-serial"

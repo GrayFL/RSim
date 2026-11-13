@@ -35,10 +35,14 @@ async with Runtime(service):
 
 ## 配置与原生驱动
 
-[话题配置模板](../examples/control/chassis_topics.example.yaml) 通过 `rsim.config.load_chassis(path, hardware=False)` 组装 `TopicChassis`，选择 `wheel_imu` 或 `scan_imu`。它提供 `.pose`、`.velocity`、`.odometry`、`.control` 和 `.chassis.state`。
+[话题配置模板](../examples/control/chassis_topics.example.yaml) 通过 `rsim.config.load_chassis(path, hardware=False)` 组装 `TopicChassis`，默认 `mode: EKF`。`EKF_ICP` 同时运行轮速＋IMU EKF 和增加 ICP 的第二套 EKF；`feedback: ekf` 或 `ekf_icp` 独立选择底盘控制反馈。两套估计共享输入 Signal，使用不同的原生命名空间和 odom frame。
+
+组合开放 `.ekf_pose/.ekf_odom`，启用第二套时再提供 `.ekf_icp_pose/.ekf_icp_odom`；`.pose/.odom` 指向选中的反馈，`.odometry` 是对应估计器组件。`odometry.prefix/world_frame` 配置第一套，`icp_odometry` 覆盖第二套参数。建图通过自己的 `sources.odom` 选择 ROS 话题或已有 RSim 信号，不改变底盘反馈选择。
 
 ```bash
-python -m rsim.apps.chassis_service --config configs/chassis_topics.yaml
+python -m rsim.apps.chassis_service --config configs/control/chassis.yaml
+# 同时提供两套里程计，底盘控制仍用第一套。
+python -m rsim.apps.chassis_service --config configs/control/chassis.yaml --mode EKF_ICP --feedback ekf
 ```
 
 默认只允许零速。需要运动时增加 `--enable-motion`；已运行的 STM32 节点也需独立启用运动。硬件在其所在机器通过[独立脚本](bringup.md)启动，服务拒绝 `start_driver: true`。IMU 使用 `rsim_hipnuc`，2D 雷达使用 `bluesea2`。变更 remap 后应保持配置中的 `topic` 与原生输出一致。轮式融合需要 ROS `robot_localization`，二维前端另需 `rtabmap_odom`。

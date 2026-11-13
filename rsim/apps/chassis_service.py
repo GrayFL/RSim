@@ -27,7 +27,8 @@ async def run(args):
             robot = None
             if not args.simulate:
                 from rsim.config import load_chassis
-                robot = load_chassis(args.config, motion_enabled=args.enable_motion, hardware=False)
+                robot = load_chassis(args.config, motion_enabled=args.enable_motion, hardware=False,
+                    **{key: getattr(args, key) for key in ('mode', 'feedback') if getattr(args, key, None) is not None})
             from rsim.components.vehicle import VehicleParameters
             defaults = VehicleParameters()
             service = Chassis(
@@ -65,6 +66,8 @@ def main():
     group.add_argument("--config", help="topic-only chassis YAML; hardware must already be running")
     group.add_argument("--simulate", action="store_true")
     parser.add_argument("--enable-motion", action="store_true")
+    parser.add_argument('--mode', choices=('EKF', 'EKF_ICP'), help='override enabled odometry streams')
+    parser.add_argument('--feedback', choices=('ekf', 'ekf_icp'), help='local control feedback; independent of mapping')
     parser.add_argument("--blas-threads", type=int, default=1)
     parser.add_argument("--reconnect-delay", type=float, default=1,
                         help="retry failed topic connections after this delay (0.1 to 5 seconds)")

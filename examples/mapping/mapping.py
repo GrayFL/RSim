@@ -12,7 +12,7 @@ from rsim import Runtime, load_mapper, GraphMap
 ASSETS = Path(__file__).resolve().parents[2] / 'assets' / 'mapping'
 
 
-async def capture(config, *, seconds=15, output=None):
+async def capture(config, *, seconds=15, output=None, connect=False):
     output = Path(output
                  ) if output is not None else ASSETS / time.strftime(
                         'session-%Y%m%d-%H%M%S'
@@ -20,7 +20,7 @@ async def capture(config, *, seconds=15, output=None):
     output = output.expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
     mapper = load_mapper(
-        config, overrides={'database': str(output / 'rtabmap.db')}
+        config, providers=not connect, overrides={'database': str(output / 'rtabmap.db')}
         )
     samples = []
     async with Runtime(mapper):
@@ -98,13 +98,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('config', type=Path)
     parser.add_argument('--seconds', type=float, default=15)
+    parser.add_argument('--connect', action='store_true', help='read an existing mapping service without starting another provider')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--plot', action='store_true')
     args = parser.parse_args()
     if args.seconds <= 0:
         parser.error('--seconds must be positive')
     report = asyncio.run(
-        capture(args.config, seconds=args.seconds, output=args.output)
+        capture(args.config, seconds=args.seconds, output=args.output, connect=args.connect)
         )
     print(json.dumps(report, indent=2))
     if args.plot:

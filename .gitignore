@@ -4,7 +4,26 @@ __pycache__/
 build/
 dist/
 assets
-/configs
+/configs/*
+!/configs/README.md
+examples/**/start_*.env
+# Local scratch work stays on disk, outside the shared examples.
+/test.ipynb
+/examples/lidar/probe_robin.py
+# Generated recordings and maps belong under assets/, never in source commits.
+*.bag
+*.db3
+*.mcap
+*.db
+*.db.back
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.npy
+*.npz
+*.pcd
+*.ply
 AGENTS.md
 PROJECT.md
 .*

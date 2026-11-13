@@ -13,7 +13,7 @@ python -m rsim.apps.chassis_service --simulate --enable-motion
 先在硬件主机独立启动驱动，再在服务主机运行[话题接入与里程计](odometry.md)。省略 `--enable-motion` 时服务禁止非零运动；服务不启动电机或传感器，也不修改硬件原有的运动许可：
 
 ```bash
-python -m rsim.apps.chassis_service --config configs/chassis_topics.yaml
+python -m rsim.apps.chassis_service --config configs/control/chassis.yaml
 ```
 
 也可以直接组装并纳入已有事件循环：
@@ -68,11 +68,11 @@ python -m rsim.apps.chassis_command rotate --deg 0
 准备本地参数：
 
 ```bash
-mkdir -p configs
-cp examples/control/keyboard.example.yaml configs/keyboard.yaml
-python -m rsim.apps.keyboard_control --config configs/keyboard.yaml
+mkdir -p configs/control
+cp examples/control/keyboard.example.yaml configs/control/keyboard.yaml
+python -m rsim.apps.keyboard_control --config configs/control/keyboard.yaml
 # 实机零速联调：模型响应输入，发给服务的速度始终为零
-python -m rsim.apps.keyboard_control --config configs/keyboard.yaml --dry-run
+python -m rsim.apps.keyboard_control --config configs/control/keyboard.yaml --dry-run
 ```
 
 W/S 施加正/负线加速度，A/D 施加正/负角加速度。松键后速度逐渐衰减；空格立即制动，Esc 或 Ctrl-C 结束。倒车时 A 仍表示左转的正角速度，这是差速机器人的角速度约定。

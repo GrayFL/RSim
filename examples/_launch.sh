@@ -3,6 +3,14 @@
 set -eo pipefail
 RSIM_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 
+# A recipe contains argv arrays, never an implicitly evaluated shell command.
+launch_recipe() {
+    local command=$1; shift
+    CMD=(python -m rsim.apps.launch_config --config "$RSIM_CONFIG" --command "$command")
+    [[ $action != plan ]] || CMD+=(--plan)
+    CMD+=(-- "$@")
+}
+
 launch_activate() {
     if [[ -n ${RSIM_CONDA_ENV:-} ]]; then
         if [[ -n ${RSIM_CONDA_SH:-} ]]; then
@@ -19,13 +27,6 @@ launch_activate() {
     export PYTHONUNBUFFERED=1 OPENBLAS_NUM_THREADS=1
 }
 
-launch_dds() {
-    export RSIM_DDS_LOCAL_IP=${RSIM_DDS_LOCAL_IP:?Set RSIM_DDS_LOCAL_IP}
-    export RSIM_DDS_PEER_IP=${RSIM_DDS_PEER_IP:?Set RSIM_DDS_PEER_IP}
-    export RSIM_DDS_DOMAIN=${RSIM_DDS_DOMAIN:-42}
-    export CYCLONEDDS_URI=${RSIM_CONTROL_DDS_URI:-file://$RSIM_ROOT/examples/control/cyclonedds.remote.xml}
-}
-
 launch_owned() {
     [[ $(tmux show-options -v -t "$launch_session" @rsim-root 2>/dev/null) == "$RSIM_ROOT" ]] &&
     [[ $(tmux show-options -v -t "$launch_session" @rsim-role 2>/dev/null) == "$launch_role" ]]
@@ -36,11 +37,23 @@ launch_main() {
     local action=${1:-start}; [[ $# == 0 ]] || shift
     if [[ $action == --help || $action == help ]]; then
         echo "Usage: bash $launch_entry {start|run|plan|status|attach|stop} [arguments]"
-        echo "Local settings: configs/$launch_role.env (override with RSIM_ENV_FILE)."
+        echo "Local settings: ${launch_entry%.sh}.env, then adjacent .env. Override with RSIM_ENV_FILE."
+        echo 'RSIM_CONFIG is required: select a launch YAML, relative to the project root.'
         launch_help; return
     fi
-    export RSIM_ENV_FILE=${RSIM_ENV_FILE:-$RSIM_ROOT/configs/$launch_role.env}
-    [[ $RSIM_ENV_FILE == /* ]] || RSIM_ENV_FILE=$PWD/$RSIM_ENV_FILE
+    if [[ -n ${RSIM_ENV_FILE:-} ]]; then
+        [[ $RSIM_ENV_FILE == /* ]] || RSIM_ENV_FILE=$PWD/$RSIM_ENV_FILE
+        [[ -f $RSIM_ENV_FILE ]] || { echo "Environment file not found: $RSIM_ENV_FILE" >&2; return 2; }
+    else
+        RSIM_ENV_FILE=
+        if [[ -f ${launch_entry%.sh}.env ]]; then
+            RSIM_ENV_FILE=${launch_entry%.sh}.env
+        elif [[ -f $(dirname -- "$launch_entry")/.env ]]; then
+            RSIM_ENV_FILE=$(dirname -- "$launch_entry")/.env
+        fi
+    fi
+    export RSIM_ENV_FILE
+    cd "$RSIM_ROOT"
     if [[ -f $RSIM_ENV_FILE ]]; then set -a; source "$RSIM_ENV_FILE"; set +a; fi
     launch_session=${RSIM_TMUX_SESSION:-rsim-$launch_role}
     [[ $launch_session =~ ^[a-zA-Z0-9_-]+$ ]] || { echo 'Invalid tmux session name' >&2; return 1; }
@@ -89,6 +102,10 @@ launch_main() {
         *) echo "Unknown action: $action" >&2; return 2 ;;
     esac
     launch_activate
+    [[ -n ${RSIM_CONFIG:-} ]] || {
+        echo "RSIM_CONFIG is required; set it in ${launch_entry%.sh}.env or the process environment." >&2
+        return 2
+    }
     if [[ $action == run && ${#windows[@]} != 1 ]]; then
         echo 'run requires exactly one hardware window name' >&2; return 2
     fi
@@ -101,13 +118,21 @@ launch_main() {
     done
     for window in "${windows[@]}"; do
         if [[ ${launch_group:-0} == 1 ]]; then
-            selected=("$window"); launch_command "$window"
+            selected=("$window")
         else
-            selected=("$@"); launch_command "$@"
+            selected=("$@")
+        fi
+        if declare -F launch_config_command >/dev/null; then
+            launch_config_command "${selected[@]}"
+        elif [[ ${launch_group:-0} == 1 ]]; then
+            launch_recipe "$window"
+        else
+            launch_recipe main "$@"
         fi
         target="=$launch_session:$window"
         if [[ $action == plan ]]; then
-            printf '%s: ' "$window"; printf '%q ' "${CMD[@]}"; printf '\n'
+            printf '%s: ' "$window"
+            "${CMD[@]}"
         elif [[ $action == run ]]; then
             local log_dir=$RSIM_ROOT/assets/bringup/$launch_role
             mkdir -p "$log_dir/ros"

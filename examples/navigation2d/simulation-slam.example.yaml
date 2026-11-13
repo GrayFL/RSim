@@ -1,0 +1,28 @@
+schema_version: 1
+slam2d:
+  mode: mapping
+  estimator: fused
+  output: ../../assets/navigation2d
+  prefix: /rsim/navigation2d
+  scan_mount:
+    wrd_frame: base_footprint
+    ego_frame: laser_frame
+    position: [0, 0, 0]
+    rotation: [0, 0, 0, 1]
+  imu_mount:
+    wrd_frame: base_footprint
+    ego_frame: imu_frame
+    position: [0, 0, 0]
+    rotation: [0, 0, 0, 1]
+  rtabmap:
+    Rtabmap/DetectionRate: "2"
+    RGBD/LinearUpdate: "0.05"
+    RGBD/AngularUpdate: "0.04"
+    RGBD/OptimizeFromGraphEnd: "false"
+    Grid/CellSize: "0.05"
+    Grid/RangeMin: "0.15"
+    Grid/RangeMax: "12"
+  fusion:
+    frequency: 50.0
+    smooth_lagged_data: true
+    history_length: 3.0

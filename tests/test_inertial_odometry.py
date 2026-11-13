@@ -141,7 +141,8 @@ def test_generic_chassis_service_accepts_pose_and_sink():
     service = Chassis(pose=estimate.pose, velocity=source.velocity)
     assert service.controller.odometry is None
     assert service.controller.pose._target is estimate.pose
-    assert service.controller.velocity is source.velocity
+    assert service.actuator is source.velocity
+    assert service.connection.sink is source.velocity
 
 
 def test_config_loader_preserves_legacy_chassis_section(tmp_path, monkeypatch):
@@ -153,13 +154,52 @@ def test_config_loader_preserves_legacy_chassis_section(tmp_path, monkeypatch):
     assert load_chassis(path) == (path, {'motion_enabled': False})
 
 
-def test_native_mapping_inputs_keep_local_ros_signals(tmp_path):
-    from rsim.adapters.ros2 import RosContext
-    from rsim.adapters.ros2.mapping_input import MappingInputs
-    inputs = MappingInputs(RosContext(), None, prefix='/test/map',
-        lidar_driver=Component(), camera_driver=Component(), mounts=[],
-        topics={'imu':'/imu','odom':'/wheel','scan':'/scan'},
-        timing={'lidar':{'offset_s':0},'chassis':{'offset_s':0}},cloud_filter={})
-    assert inputs.bridge is None
-    assert {c.topic for c in inputs.remote.values()} == {'/imu','/wheel','/scan'}
-    assert len(inputs.inputs) == 3
+def test_ros_topic_burst_is_bounded_and_fans_out_original_frames():
+    Imu = pytest.importorskip('sensor_msgs.msg').Imu
+    from rsim import Runtime
+    from rsim.drivers.ros_topics import ROS2TopicFactory
+    callbacks = []
+    ros = Component()
+    ros.node = SimpleNamespace(
+        create_subscription=lambda cls, topic, callback, qos: callbacks.append(callback),
+        destroy_subscription=lambda sub: None)
+    recipe = ROS2TopicFactory('/imu', 'imu', history=512)
+    first, second = recipe.build(ros=ros), recipe.build(ros=ros)
+    readers = [Component(inputs=(source.imu,)) for source in (first, second)]
+
+    async def run():
+        async with Runtime(*readers):
+            assert len(callbacks) == 1  # Runtime canonicalizes the configured source.
+            epoch = 1_793_934_793_123_456_789
+            for i in range(100):
+                msg = Imu()
+                msg.header.frame_id = 'device_imu'
+                msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(epoch + i*5_000_000, 10**9)
+                callbacks[0](msg)
+            canonical = first.imu._resolved().producer
+            await canonical.convert()
+            frames = first.imu.frames
+            assert len(frames) == 32 and canonical.dropped == 68
+            assert frames[0].stamp_ns == epoch + 68*5_000_000
+            assert frames[-1].stamp_ns == epoch + 99*5_000_000
+            for left, right in zip(frames, second.imu.frames):
+                assert left is right and left.sample_id is right.sample_id
+                assert left.data['header']['frame_id'] == 'device_imu'
+                assert left.received_ns == right.received_ns and left.received_ns > 0
+    asyncio.run(run())
+
+
+def test_mapping_fusion_reuses_source_ports_without_ros_round_trip(tmp_path):
+    from rsim.drivers.mapping import MappingFactory
+    mounts = {f'body_{name}': dict(wrd_frame='base_footprint', ego_frame=name)
+              for name in ('imu', 'lidar', 'camera', 'scan')}
+    graph = MappingFactory(database=str(tmp_path/'map.db'), mounts=mounts,
+        timing={'lidar': {'offset_s': 0}}, scan2d_parameters={}, fusion_parameters={}).build()
+    sources = graph.ingress.sources
+    assert not graph.ingress.outputs  # No copied intermediate Signals either.
+    assert not graph.ingress.relay_imu
+    assert graph.fusion.body_imu.source is sources['imu']
+    assert graph.fusion.wheel is sources['wheel']
+    assert graph.scan_odometry.sources == {'wheel': sources['wheel'], 'scan': sources['scan']}
+    assert graph.mapping.camera is sources['camera']
+    assert sources['camera'] in graph.inputs

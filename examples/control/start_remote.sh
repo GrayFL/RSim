@@ -6,22 +6,17 @@ launch_help() {
     echo 'One-shot CLI: run command status | run command move 0 | run command rotate --deg 0'
     echo 'Other arguments pass through to keyboard_control (e.g. --input terminal).'
 }
-launch_command() {
-    launch_dds
+launch_config_command() {
     if [[ ${1:-} == command ]]; then
         shift
-        CMD=(python -m rsim.apps.chassis_command --name "${RSIM_CHASSIS_NAME:-chassis}"
-            --domain "$RSIM_DDS_DOMAIN" "$@")
+        launch_recipe command "$@"
     else
         local options=() dry_run=1 arg
         for arg in "$@"; do
             if [[ $arg == --live ]]; then dry_run=0; else options+=("$arg"); fi
         done
-        CMD=(python -m rsim.apps.keyboard_control --name "${RSIM_CHASSIS_NAME:-chassis}"
-            --domain "$RSIM_DDS_DOMAIN" --input pygame
-            --config "${RSIM_KEYBOARD_CONFIG:-examples/control/keyboard.example.yaml}")
-        [[ $dry_run == 0 ]] || CMD+=(--dry-run)
-        CMD+=("${options[@]}")
+        [[ $dry_run == 0 ]] || options+=(--dry-run)
+        launch_recipe main "${options[@]}"
     fi
 }
 launch_main remote "$@"

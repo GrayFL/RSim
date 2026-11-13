@@ -1,0 +1,72 @@
+# Copy to configs/launch/hardware.yaml on the hardware host.
+# Use stable serial identities. Only restart the window whose settings changed.
+schema_version: 1
+environment:
+  ROS_DOMAIN_ID: "0"
+commands:
+  stm32:
+    - ros2
+    - run
+    - rsim_stm32
+    - stm32_node
+    - --ros-args
+    - -r
+    - __ns:=/rsim/chassis
+    - -r
+    - __node:=stm32_driver
+    - -p
+    - port:=/dev/serial/by-id/your-stm32
+    - -p
+    - motion_enabled:=false  # Explicitly enable only for supervised motion.
+    - -p
+    - max_linear:=0.25
+    - -p
+    - max_angular:=0.5
+  imu:
+    - ros2
+    - run
+    - rsim_hipnuc
+    - serial_node
+    - --ros-args
+    - -p
+    - port:=/dev/serial/by-id/your-body-imu
+    - -p
+    - baudrate:=460800  # Receiver rate; does not reconfigure the device.
+    - -p
+    - frame_id:=imu_frame
+    - -p
+    - navigation_frame:=enu
+    - -r
+    - imu/data:=/rsim/chassis/imu/data
+  bluesea:
+    # Resolve the stable identity before passing it to the vendor's short buffer.
+    # $$ escapes a literal dollar through the recipe's variable substitution.
+    - bash
+    - -ec
+    - 'port=$$(realpath -e -- "$$1"); shift; exec ros2 run bluesea2 bluesea2_node --ros-args -p "port:=$$port" "$$@"'
+    - bluesea
+    - /dev/serial/by-id/your-bluesea
+    - -p
+    - type:=uart
+    - -p
+    - baud_rate:=500000
+    - -p
+    - frame_id:=laser_frame
+    - -p
+    - raw_bytes:=3
+    - -p
+    - output_360:=true
+    - -p
+    - output_scan:=true
+    - -p
+    - output_cloud:=false
+    - -p
+    - output_cloud2:=false
+    - -p
+    - with_angle_filter:=false
+    - -p
+    - max_dist:=50.0
+    - -p
+    - inverted:=true
+    - -p
+    - scan_topic:=/rsim/chassis/scan_raw

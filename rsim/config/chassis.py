@@ -3,7 +3,7 @@ from pathlib import Path
 from .loader import read_config
 
 
-def load_chassis(path, *, motion_enabled=False, hardware=True):
+def load_chassis(path, *, motion_enabled=False, hardware=True, mode=None, feedback=None):
     path = Path(path).expanduser().resolve()
     config = read_config(path)
     if 'calibration' in config or 'chassis' not in config:
@@ -13,4 +13,6 @@ def load_chassis(path, *, motion_enabled=False, hardware=True):
         return load_local_chassis(path, motion_enabled=motion_enabled)
     from rsim.drivers.native_chassis import NativeChassisFactory, TopicChassisFactory
     factory = NativeChassisFactory if hardware else TopicChassisFactory
-    return factory.from_config(path, overrides={'motion_enabled': motion_enabled}).build()
+    overrides = {'motion_enabled': motion_enabled}
+    overrides.update({key: value for key, value in dict(mode=mode, feedback=feedback).items() if value is not None})
+    return factory.from_config(path, overrides=overrides).build()

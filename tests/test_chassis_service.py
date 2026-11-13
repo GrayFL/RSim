@@ -43,7 +43,7 @@ def test_dds_motion_and_cancellation_release_control():
             action.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await action
-            assert server.controller.velocity.producer.applied == VelocityCommand()
+            assert server.actuator.producer.applied == VelocityCommand()
             assert server.owner is None
             await other.drive(VelocityCommand(0.05, 0))
             await other.stop()
@@ -127,7 +127,7 @@ def test_service_task_failure_stops_inflight_action():
             server.task("injected", fail, hz=100)
             await asyncio.sleep(0.2)
             assert server._failure is not None
-            assert server.controller.velocity.producer.applied == VelocityCommand()
+            assert server.actuator.producer.applied == VelocityCommand()
             action.cancel()
             await asyncio.gather(action, return_exceptions=True)
 
@@ -197,7 +197,7 @@ asyncio.run(main())
 
     async def run():
         server, _ = setup()
-        source = server.controller.velocity.producer
+        source = server.actuator.producer
         async with Runtime(server):
             child = await asyncio.create_subprocess_exec(
                 os.environ.get("RSIM_TEST_CLIENT_PYTHON", sys.executable),
@@ -232,4 +232,57 @@ asyncio.run(main())
                     child.kill()
                     await child.wait()
 
+    asyncio.run(run())
+
+
+def test_default_mux_manual_priority_release_and_input_expiry():
+    async def run():
+        server, manual = setup()
+        navigation = Chassis(server.name, channel='navigation', transport=manual.bus.config)
+        source = server.actuator.producer
+        async with Runtime(server, manual, navigation):
+            await manual.pose.get(timeout=3)
+            await navigation.pose.get(timeout=3)
+            await navigation.drive(VelocityCommand(.04), ttl=.2)
+            async with asyncio.timeout(.2):
+                while source.applied.linear_x != .04:
+                    await asyncio.sleep(.005)
+            await manual.drive(VelocityCommand(.02), ttl=.2)
+            await navigation.drive(VelocityCommand(.04), ttl=.2)
+            assert server.mux.selected == 'manual' and source.applied.linear_x == .02
+            # The client deadman sends one bounded stop; it must then yield.
+            end = time.monotonic()+.7
+            while time.monotonic() < end:
+                await navigation.drive(VelocityCommand(.04), ttl=.2)
+                await asyncio.sleep(.04)
+            assert server.mux.selected == 'navigation' and source.applied.linear_x == .04
+            await manual.drive(VelocityCommand(), ttl=.15)
+            assert source.applied == VelocityCommand()
+            navigation.owns = False
+            manual.owns = False
+            await asyncio.sleep(.65)
+            assert source.applied == VelocityCommand() and server.mux.selected is None
+    asyncio.run(run())
+
+
+def test_command_expiring_during_controller_admission_does_not_stop_service():
+    from rsim.core.commands import CommandRejected
+    async def run():
+        server, client = setup()
+        drive = server.controller.drive
+        delayed = True
+        async def slow(command, **kwargs):
+            if delayed:
+                await asyncio.sleep(.08)
+            return await drive(command, **kwargs)
+        server.controller.drive = slow
+        async with Runtime(server, client):
+            await client.pose.get(timeout=3)
+            with pytest.raises(CommandRejected) as caught:
+                await client.drive(VelocityCommand(.02), ttl=.04)
+            assert caught.value.reason == 'expired'
+            await asyncio.sleep(.1)
+            delayed = False
+            assert (await client.drive(VelocityCommand(), ttl=.25))['accepted']
+            assert server.actuator.producer.applied == VelocityCommand()
     asyncio.run(run())

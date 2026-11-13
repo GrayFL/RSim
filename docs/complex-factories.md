@@ -51,7 +51,7 @@ sources:
     transport: {backend: cyclonedds, domain_id: 0}
 ```
 
-- `ros_topic`：`topic` 指定原生话题，适用于 IMU、轮速、扫描。工厂本地图共用一个 RosContext。
+- `ros_topic`：`topic` 指定原生话题，通过 ROS2TopicFactory 构造 IMU、轮速、扫描、点云、图像或标定源；可配置 `hz/queue_size/batch_size/reliability`。工厂本地图共用一个 RosContext。
 - `shared_device`：连接多端口 SharedProvider；必须明确 `key/interface_version`，可声明 `port/schema/clock/history/transport/revision`。
 - `shared_sensor`：连接既有单输出 SharedSensor；用 `version` 代替 `interface_version`，支持 `key/port/clock/history/transport/revision`。D435 Bundle 可额外用 `bundle_stream: color` 选择图像；配置中的 version 必须与已有提供端一致。
 
@@ -85,7 +85,7 @@ MappingFactory 独占 `pose/odometry/map/rgb_map/status` 的完整声明，`hist
 from rsim.drivers import MappingFactory
 
 recipe = MappingFactory.from_config("mapping.yaml")
-local = recipe.build(input_source=recorded_inputs)  # 或 build(ros=ros, sources={...})
+local = recipe.build(sources={"imu": recorded.imu})  # 同一图可继续复用这个 Signal
 client = recipe.device()
 ```
 
@@ -105,7 +105,7 @@ client = Mapper("mapping", ports=MappingFactory.port_specs(history=3),
 
 ## 生成参数与迁移
 
-EKF、ICP、MappingFusion 和 RTAB 参数在构造时保持为 `GeneratedParameters` 内容快照。Driver.open 原子写入当前会话的私有 YAML，验证摘要后启动原生进程；启动失败、取消或关闭先停止子进程，再清理自有临时目录。原始 `--params-file` 只读取和校验，始终由用户持有。
+EKF、ICP、Super-LIO 和 RTAB 参数在构造时保持为 `GeneratedParameters` 内容快照。Driver.open 原子写入当前会话的私有 YAML，验证摘要后启动原生进程；启动失败、取消或关闭先停止子进程，再清理自有临时目录。原始 `--params-file` 只读取和校验，始终由用户持有。
 
 | 旧行为/入口 | 当前行为 |
 | --- | --- |
@@ -116,6 +116,8 @@ EKF、ICP、MappingFusion 和 RTAB 参数在构造时保持为 `GeneratedParamet
 | `TopicChassis(relay_transport=...)` | 删除自动 relay 启动；使用原生话题或已有提供端引用 |
 | `devices.Mapper(name, history=...)` | 使用 Factory.device，或明确传入 ports/interface_version |
 | `devices.mapping.mapping_ports` | 已删除，完整声明只在 MappingFactory.port_specs |
+| ROS2Topic 的旧 SharedSensor / `ros2-topic-v1` | 重启为 `ros2-topic-ports-v1` 的 SharedProvider，客户端使用命名端口及匹配 clock/history |
+| Mapping 的 `topics/connection/start_drivers/geometry_file`、`input_source` | 统一使用 `sources` 引用或注入 Signal、显式 `mounts` 与独立硬件启动配置 |
 | `mapping-ports-v1` | 更新提供端和客户端到 v2，不能混用旧实例 |
 
 `tests/test_complex_factories.py` 覆盖真实 spawn 构图、两种共享输入协议、单 ROS owner、原始命令期限、持久资源竞争与失败回滚。共享 NativeRobot 测试以测试组件替代物理电机/原生估计器；它验证组合和传输，不代表实机验收。`tests/test_generated_parameters.py` 启动真实可执行子进程检查运行期参数和清理。真实 ROS2 EKF/ICP/SLAM 与硬件激活单独标记为未运行；CPU、MuJoCo 和跨库导航验收见对应阶段记录。

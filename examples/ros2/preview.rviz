@@ -4,7 +4,7 @@ Panels:
 Visualization Manager:
   Class: ""
   Global Options:
-    Fixed Frame: seyond
+    Fixed Frame: lidar3d
     Frame Rate: 20
     Background Color: 24; 28; 36
   Displays:

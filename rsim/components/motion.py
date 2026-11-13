@@ -5,10 +5,11 @@ import asyncio
 from dataclasses import dataclass
 import math
 import time
+import uuid
 
 from graphmap.pose import Pose
 
-from rsim.core.commands import CommandSink, VelocityCommand
+from rsim.core.commands import CommandSink, VelocityCommand, CommandEnvelope, CommandRejected
 from rsim.core.component import Component, ComponentError
 from .odometry import PlanarOdometry
 from rsim.core.signal import as_signal
@@ -85,6 +86,7 @@ class ChassisController(Component):
         self._movement = None
         self._command_lock = asyncio.Lock()
         self._sent = False
+        self.command_epoch, self.command_sequence = uuid.uuid4().hex, 0
         self.task("motion", self._tick, hz=self.hz)
 
     def _available(self):
@@ -144,10 +146,19 @@ class ChassisController(Component):
                 # be followed by a late nonzero command from the same tick.
                 await self._zero()
 
-    async def _send(self, command, *, ttl=None):
+    async def _send(self, command, *, ttl=None, deadline_ns=None):
         self._sent = True
+        now = time.monotonic_ns()
+        bound = now+int((self.command_ttl if ttl is None else ttl)*1e9)
+        if deadline_ns is not None:
+            bound = min(bound, deadline_ns)
+        if bound <= now:
+            raise CommandRejected('command expired before controller delivery', reason='expired')
+        self.command_sequence += 1
+        envelope = CommandEnvelope(command, 'controller:'+self._instance_id,
+                                   self.command_epoch, self.command_sequence, bound)
         async with asyncio.timeout(max(.5, self.command_ttl * 2)):
-            await self.velocity.set(command, ttl=self.command_ttl if ttl is None else ttl, _writer=self)
+            return await self.velocity.set(envelope, _writer=self)
 
     async def _zero(self):
         async with self._command_lock:
@@ -166,7 +177,7 @@ class ChassisController(Component):
             if movement is not None and not movement.result.done():
                 movement.result.set_exception(MotionError("movement interrupted by stop()"))
 
-    async def drive(self, command, *, ttl=None):
+    async def drive(self, command, *, ttl=None, deadline_ns=None):
         """One manual velocity update; mutually exclusive with move/rotate."""
         self._available()
         if not isinstance(command, VelocityCommand):
@@ -182,7 +193,7 @@ class ChassisController(Component):
                 frame = await self.pose.get(timeout=self.pose_timeout)
                 if time.time_ns()-frame.received_ns > self.pose_timeout*1e9:
                     raise MotionError('pose feedback is stale')
-            await self._send(command, ttl=ttl)
+            return await self._send(command, ttl=ttl, deadline_ns=deadline_ns)
 
     async def close(self):
         movement, self._movement = self._movement, None

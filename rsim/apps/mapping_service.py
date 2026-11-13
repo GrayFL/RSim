@@ -8,20 +8,19 @@ from pathlib import Path
 import time
 import uuid
 
-from rsim.config import load_mapper, read_config
+from rsim.config import load_mapper
 from rsim.runtime import Runtime
 
 logger = logging.getLogger(__name__)
 
 
 async def run(args):
-    settings = read_config(args.config)['mapping']
-    if settings.get('start_drivers') or settings.get('connection'):
-        raise ValueError('mapping service only subscribes to existing ROS2 topics; start hardware separately')
+    # Validate before creating a session directory; recipes only own algorithms.
+    from rsim.drivers.mapping import MappingFactory
+    MappingFactory.from_config(args.config)
     session = Path(args.output)/('session-'+time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:6])
     session.mkdir(parents=True)
-    mapper = load_mapper(args.config, overrides={'start_drivers': False,
-        'database': str((session/'rtabmap.db').resolve())})
+    mapper = load_mapper(args.config, overrides={'database': str((session/'rtabmap.db').resolve())})
     # A service lease does not need to import the complete map on every update.
     # Map clients request their own ports when they connect.
     async with Runtime(mapper.pose, mapper.status):

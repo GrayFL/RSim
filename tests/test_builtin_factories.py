@@ -102,9 +102,14 @@ def test_shared_and_device_do_not_build_and_keep_existing_client_keys(monkeypatc
         provider, client = recipe.shared(), recipe.device()
         if isinstance(recipe, D435Factory):
             provider, client = provider.source.producer, client.source.producer
-        assert provider.source_key == client.source_key
-        assert provider.version == client.version
-        assert provider.factory is not None and client.factory is None
+        if isinstance(recipe, ROS2TopicFactory):
+            assert provider.component_key == client.component_key
+            assert provider.interface_version == client.interface_version == recipe.INTERFACE_VERSION
+            assert provider.factory is not None and not hasattr(client, 'factory')
+        else:
+            assert provider.source_key == client.source_key
+            assert provider.version == client.version
+            assert provider.factory is not None and client.factory is None
 
 
 def test_compatibility_functions_delegate_to_recipe_implementations(tmp_path):
@@ -168,7 +173,9 @@ def test_rpc_chassis_injects_live_ports_without_storing_them_in_recipe():
     recipe = ChassisFactory(control={'command_ttl': .2})
     service = recipe.build(pose=pose, velocity=velocity)
     assert service.controller.pose._target is pose
-    assert service.controller.velocity is velocity
+    assert service.actuator is velocity
+    assert service.connection.sink is velocity
+    assert service.controller.velocity is service.channels['manual'].command
     assert not service.controller.motion_enabled
     specs = recipe.port_specs(pose=pose)
     assert specs['pose'].clock == 'test:pose'

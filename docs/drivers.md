@@ -136,6 +136,12 @@ async def main():
 asyncio.run(main())
 ```
 
-`kind` 可选 `imu`、`scan`、`odom`、`state`。扫描距离和强度是 `float32` NumPy 数组，保留无效距离的 `Inf`；里程计是嵌套字典；诊断的 `level` 是整数。每个 `Frame` 保留 ROS 源时间戳、时间域和接收时间。`rsim.devices.BlueSea(port)` 则用于与 BlueSea provider **同机**的连接，跨主机使用上面的扫描话题中继。
+`kind` 可选 `imu`、`scan`、`odom`、`state`、`points`、`image`、`camera_info`。点云和图像分别为 RSim `PointCloud`、`Image`；标定为消息字段字典。扫描距离和强度是 `float32` NumPy 数组，保留无效距离的 `Inf`；里程计是嵌套字典；诊断的 `level` 是整数。每个 `Frame` 保留 ROS 源时间戳、时间域和接收时间。`rsim.devices.BlueSea(port)` 则用于与 BlueSea provider **同机**的连接，跨主机使用上面的扫描话题中继。
 
 上例的扫描是雷达原始 `LaserScan`。若应用需要屏蔽车体结构造成的固定角区，应在消费原始扫描前显式配置扫描过滤；此 provider 不会自动应用旧 ROS1 的滤波器配置。
+
+
+`ROS2TopicFactory(topic, kind, ...).build(ros=ros)` 构造本地订阅源，可将同一 Signal 登记为多个组件的输入，不经过共享进程。`.shared()` 声明独立提供端，`devices.ROS2Topic` 只连接已有提供端。两种部署使用相同转换与时间契约。提供端配置包含接收队列、批量大小、调度频率和可靠性；同名提供端配置不一致会拒绝复用。查询历史 `history` 不充当接收队列上限，IMU 默认只缓存32条待转换消息。
+
+
+ROS2Topic 的跨进程协议为 `ros2-topic-ports-v1`，使用 SharedProvider/SharedComponent 的正式命名端口。旧 `ros2-topic-v1` 单输出服务需停止后用新版重启；引用改为 `shared_device` 与 `interface_version: ros2-topic-ports-v1`，不保留旧协议回退。提供端和客户端需声明相同 `clock/history`，设备时钟可通过 CLI 的 `--clock` 指定。共享端口传递有界快照，不保证逐条交付全部硬件采样；高频积分输入优先复用本地 Signal，跨进程部署需实测样本率与最大源时间间隔。

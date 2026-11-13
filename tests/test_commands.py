@@ -115,3 +115,59 @@ def test_reopen_retires_old_controller_and_accepts_new_session_immediately():
             await device.velocity.set(VelocityCommand(2))
             assert device.applied[-1] == VelocityCommand(2)
     asyncio.run(run())
+
+
+def test_owner_fallback_crosses_composite_during_shutdown_without_renewing_deadline():
+    from rsim import ComponentError
+
+    class Motor(Device):
+        async def apply(self, envelope):
+            self.last_envelope = envelope
+            if not hasattr(self, 'first_envelope'):
+                self.first_envelope = envelope
+            await super().apply(envelope)
+
+    class Bridge(Component):
+        def __init__(self, target):
+            super().__init__(target)
+            self.target = target
+            self.received = []
+            self.command_targets = (target.velocity,)
+            self.velocity = CommandSink(self, 'velocity', self.forward, safe=self.safe,
+                                        fallback=VelocityCommand(), hz=200)
+
+        async def forward(self, envelope):
+            self.received.append(envelope)
+            return await self.target.velocity.set(envelope, _writer=self)
+
+        async def safe(self, _):
+            await self.target.velocity._safe()
+
+    class Owner(Component):
+        def __init__(self, target):
+            super().__init__(target)
+            self.target = target
+            self.command_targets = (target.velocity,)
+
+        async def close(self):
+            # Both raw and enveloped nonzero requests remain forbidden.
+            for value in (VelocityCommand(1), CommandEnvelope(VelocityCommand(1),
+                          'closing', 'owner', 1, time.monotonic_ns()+100_000_000)):
+                with pytest.raises(ComponentError, match='only owner fallback'):
+                    await self.target.velocity.set(value, _writer=self)
+            with pytest.raises(ComponentError, match='only owner fallback'):
+                await self.target.velocity.set(VelocityCommand())
+            self.zero = CommandEnvelope(VelocityCommand(), 'closing', 'owner', 2,
+                                        time.monotonic_ns()+100_000_000)
+            await self.target.velocity.set(self.zero, _writer=self)
+
+    async def run():
+        motor = Motor()
+        bridge = Bridge(motor)
+        owner = Owner(bridge)
+        async with Runtime(owner):
+            pass
+        assert bridge.received[0] is owner.zero
+        assert motor.first_envelope is owner.zero
+        assert motor.applied and all(command == VelocityCommand() for command in motor.applied)
+    asyncio.run(run())

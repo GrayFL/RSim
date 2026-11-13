@@ -18,7 +18,7 @@ class NativeRobot(Component):
     Both paths share exactly one lower-level actuator owner.
     """
     def __init__(self, chassis, odometry, *, motion_enabled=False, control=None,
-                 scan=None, scan_filter=None):
+                 scan=None, scan_filter=None, estimates=None):
         super().__init__(chassis, odometry, *((scan.producer,) if scan is not None else ()))
         self.chassis, self.odometry = chassis, odometry
         self.scan, self.scan_filter = scan, scan_filter
@@ -26,6 +26,10 @@ class NativeRobot(Component):
         self.expose('pose', odometry.pose)
         self.expose('odom', odometry.odometry)
         self.expose('state', chassis.state)
+        self.estimates = dict(estimates or {'ekf': odometry})
+        for name, estimate in self.estimates.items():
+            self.expose(name+'_pose', estimate.pose)
+            self.expose(name+'_odom', estimate.odometry)
         self.velocity = CommandSink(self, 'velocity', self._apply, safe=self._safe,
             fallback=VelocityCommand(), max_ttl=chassis.velocity.guard.max_ttl_ns / 1e9)
         self.command_targets = (chassis.velocity,)
@@ -120,8 +124,10 @@ class NativeChassisFactory:
     directory: str = field(default='.', metadata={'fingerprint': False})
     scan: object = None
     scan_mount: object = None
-    estimator: str = 'wheel_imu'
+    mode: str = 'EKF'
+    feedback: str = 'ekf'
     odometry: object = None
+    icp_odometry: object = None
     control: object = None
     motion_enabled: bool = False
     sources: object = None
@@ -142,14 +148,16 @@ class NativeChassisFactory:
             raise ValueError('motion_enabled must be boolean')
         if not isinstance(self.name, str) or not self.name or '/' in self.name:
             raise ValueError('name must be a nonempty identifier without slash')
-        if self.estimator not in ('wheel_imu', 'scan_imu'):
-            raise ValueError('estimator must be wheel_imu or scan_imu')
+        if self.mode not in ('EKF', 'EKF_ICP'):
+            raise ValueError('mode must be EKF or EKF_ICP')
+        if self.feedback not in ('ekf', 'ekf_icp') or (self.feedback == 'ekf_icp' and self.mode != 'EKF_ICP'):
+            raise ValueError('feedback must select an enabled ekf or ekf_icp estimator')
         object.__setattr__(self, 'imu_mount', mount_data(self.imu_mount, name='imu_mount', base='base_footprint'))
         object.__setattr__(self, 'directory', str(Path(self.directory).expanduser().resolve()))
         if self.scan_mount is not None:
             object.__setattr__(self, 'scan_mount', mount_data(self.scan_mount, name='scan_mount', base='base_footprint'))
-        if self.estimator == 'scan_imu' and (self.scan is None or self.scan_mount is None):
-            raise ValueError('scan_imu requires scan settings and scan_mount')
+        if self.mode == 'EKF_ICP' and (self.scan is None or self.scan_mount is None):
+            raise ValueError('EKF_ICP requires scan settings and scan_mount')
         motor = dict(self.stm32)
         allowed = ({'namespace', 'start_driver', 'remote_clock', 'history'} if self.TOPIC_ONLY else
                    {f.name for f in fields(STM32Factory)} - {'motion_enabled', 'log_path', '_prepared'})
@@ -190,8 +198,15 @@ class NativeChassisFactory:
         require_keys(self.odometry or {}, {f.name for f in fields(OdometryFactory)} -
                      {'imu_mount', 'directory', 'sources', 'wheel_topic', 'imu_topic', 'scan_topic', 'scan_mount', 'schema_version'},
                      'odometry')
+        require_keys(self.icp_odometry or {}, {f.name for f in fields(OdometryFactory)} -
+                     {'imu_mount', 'directory', 'sources', 'wheel_topic', 'imu_topic', 'scan_topic', 'scan_mount', 'schema_version'},
+                     'icp_odometry')
         # Validate all estimator settings without constructing or opening its DAG.
         self._odometry_recipe()
+        if self.mode == 'EKF_ICP':
+            base, scan_fused = self._odometry_recipe(), self._odometry_recipe(scan=True)
+            if base.prefix == scan_fused.prefix or base.world_frame == scan_fused.world_frame:
+                raise ValueError('EKF and EKF_ICP must have distinct prefixes and odometry frames')
         references = dict(self.sources or {})
         require_keys(references, ('wheel', 'state', 'imu', 'scan'), 'chassis sources')
         if ('wheel' in references) != ('state' in references):
@@ -216,12 +231,17 @@ class NativeChassisFactory:
                             log_path=str(Path(self.directory) / 'stm32.log'),
                             _prepared=(self._prepared or {}).get('stm32'))
 
-    def _odometry_recipe(self, *, wheel_topic=None, scan_topic=None):
+    def _odometry_recipe(self, *, wheel_topic=None, scan_topic=None, scan=False):
         from .odometry import OdometryFactory
         options = plain(self.odometry) or {}
-        if self.estimator == 'scan_imu':
+        if scan:
+            options.update(prefix=options.get('prefix', '/rsim/odometry')+'_icp',
+                           world_frame=options.get('world_frame', 'odom_fused')+'_icp')
+            options.update(plain(self.icp_odometry) or {})
             options.update(scan_topic=scan_topic or (self.scan.get('filter') or {}).get('topic', self.scan['topic']),
                            scan_mount=plain(self.scan_mount))
+        else:
+            options.pop('scan_parameters', None)
         return OdometryFactory(imu_mount=plain(self.imu_mount), directory=self.directory,
             wheel_topic=wheel_topic or self.stm32.get('namespace', '/rsim/chassis').rstrip('/') + '/odom',
             imu_topic=self.imu['topic'], **options)
@@ -251,21 +271,25 @@ class NativeChassisFactory:
                 raise ValueError('native ros_args require explicit factory.prepare() before build/shared')
 
     @staticmethod
-    def port_specs(*, history=512, state_history=128, max_ttl=.5):
+    def port_specs(*, history=512, state_history=128, max_ttl=.5, mode='EKF'):
         positive(history, 'history', integer=True)
         positive(state_history, 'state_history', integer=True)
-        return {'pose': PortSpec(clock='ros:system', history_capacity=history),
+        result = {'pose': PortSpec(clock='ros:system', history_capacity=history),
                 'odom': PortSpec(clock='ros:system', history_capacity=history),
                 'state': PortSpec(clock='ros:system', history_capacity=state_history),
                 'velocity': PortSpec(direction='sink', clock='host:monotonic', max_ttl=max_ttl,
                                      fallback=VelocityCommand())}
+        for name in ('ekf', 'ekf_icp') if mode == 'EKF_ICP' else ('ekf',):
+            for port in ('pose', 'odom'):
+                result[name+'_'+port] = PortSpec(clock='ros:system', history_capacity=history)
+        return result
 
     def _specs(self):
         motor = (restore_setup(self._prepared['stm32'])['values'] if self._prepared and self._prepared.get('stm32')
                  else self.stm32.get('parameters') or {})
         return self.port_specs(history=(self.odometry or {}).get('history', 512),
             state_history=self.stm32.get('history', 128),
-            max_ttl=motor.get('max_command_ttl', .5))
+            max_ttl=motor.get('max_command_ttl', .5), mode=self.mode)
 
     def fingerprint(self):
         self._require_prepared()
@@ -300,7 +324,9 @@ class NativeChassisFactory:
                     key=('hipnuc-node:' if kind == 'imu' else 'bluesea-port:') + settings['port'],
                     log_path=Path(self.directory) / (kind + '.log'))
             return getattr(RosSensor(topic, kind, ros=ros, clock='ros:system', driver=driver,
-                           history=512, hz=400 if kind == 'imu' else 100), kind)
+                           history=512, hz=400 if kind == 'imu' else 100,
+                           queue_size=32 if kind == 'imu' else 2,
+                           batch_size=32 if kind == 'imu' else 1), kind)
 
         raw_imu = sensor('imu', self.imu, self.imu_mount, imu)
         scan_signal = scan_filter = None
@@ -316,13 +342,21 @@ class NativeChassisFactory:
                 masked = AngularScanMask(scan_signal, **filtering)
                 scan_filter = RosScanFilter(masked.scan, ros=ros, topic=scan_topic)
                 scan_signal = scan_filter.scan
+        estimates = {}
         if odometry is None:
-            odometry = self._odometry_recipe(wheel_topic=chassis.topics['odom'], scan_topic=scan_topic).build(
+            estimates['ekf'] = self._odometry_recipe(wheel_topic=chassis.topics['odom']).build(
                 wheel=chassis.odom, imu=raw_imu, ros=ros, scan_input=scan_signal)
-            if self.estimator == 'scan_imu' and scan_signal is not None:
-                odometry.scan.dependencies += (scan_signal.producer,)
+            if self.mode == 'EKF_ICP':
+                estimates['ekf_icp'] = self._odometry_recipe(
+                    wheel_topic=chassis.topics['odom'], scan_topic=scan_topic, scan=True).build(
+                    wheel=chassis.odom, imu=raw_imu, ros=ros, scan_input=scan_signal)
+            odometry = estimates[self.feedback]
+        else:
+            if self.mode != 'EKF':
+                raise ValueError('single injected odometry requires EKF mode')
+            estimates['ekf'] = odometry
         result = NativeRobot(chassis, odometry, motion_enabled=self.motion_enabled,
-            control=plain(self.control), scan=scan_signal, scan_filter=scan_filter)
+            control=plain(self.control), scan=scan_signal, scan_filter=scan_filter, estimates=estimates)
         validate_component_ports(result, self._specs())
         return result
 

@@ -41,7 +41,7 @@ rsim/
 
 `transport.backends.ros2` 处理本库的 DDS 描述信息；`adapters.ros2` 处理设备侧 ROS 消息。两者使用 ROS2 的目的不同，各自管理上下文，互不依赖。
 
-建图集成沿用这一划分：`drivers.mapping` 组装原生 Super-LIO / RTAB-Map，并将 `components.mapping/projection/synchronization` 的纯几何和索引对象注入适配器；`adapters.ros2.mapping_input/mapping_output/laser_mapping/scan_odometry/mapping_fusion` 处理时间、TF 与消息；`devices.mapping` 提供无 ROS 的多端口视图和 PLY 导出；`config.mapping` 读取组装配方。工厂依赖算法包是装配职责，适配器不反向导入算法实现。外部 SLAM 算法保留在原生子进程，详见 [建图工具链](mapping.md)。
+建图集成沿用这一划分：`drivers.mapping` 组装原生 Super-LIO / RTAB-Map，并将 `components.mapping/projection/synchronization` 的纯几何和索引对象注入适配器；`adapters.ros2.mapping_input/mapping_output/laser_mapping/scan_odometry/odometry` 处理时间、TF 与消息；`devices.mapping` 提供无 ROS 的多端口视图和 PLY 导出；`config.mapping` 读取组装配方。工厂依赖算法包是装配职责，适配器不反向导入算法实现。外部 SLAM 算法保留在原生子进程，详见 [建图工具链](mapping.md)。
 
 本机底盘的 `drivers.stm32` 组装 `adapters.ros2.stm32` 和原生 `ros2/rsim_stm32` 驱动，暴露 odom/state/velocity 端口；`components.imu_calibration` 在协议之外完成有限的平面 IMU 校正。位姿估计和动作控制仍由通用 `components.odometry/motion` 实现，见 [本机底盘](local-chassis.md)。
 

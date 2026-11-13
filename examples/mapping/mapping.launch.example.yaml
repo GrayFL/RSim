@@ -1,0 +1,12 @@
+schema_version: 1
+environment:
+  ROS_DOMAIN_ID: "0"
+commands:
+  main:
+    - python
+    - -m
+    - rsim.apps.mapping_service
+    - --config
+    - "${CONFIG_DIR}/../mapping/topics.yaml"
+    - --output
+    - "${RSIM_ROOT}/assets/mapping"

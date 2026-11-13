@@ -100,18 +100,12 @@ def test_mapping_recipe_keeps_scan_frontend_independent_from_super_lio(tmp_path,
     from rsim.core import Component
     from rsim.adapters.ros2 import RosContext
     from rsim.drivers.mapping import mapping_graph
-    class Inputs(Component):
-        def __init__(self):
-            self.ros=RosContext();self.prefix='/rsim/test'
-            super().__init__(self.ros)
-        def diagnostics(self):
-            return {}
     mounts={f'body_{name}':dict(wrd_frame='base_footprint',ego_frame=name)
             for name in ['imu','lidar','camera','scan']}
-    graph=mapping_graph(connection={},lidar_ip='',mounts=mounts,database=str(tmp_path/'map.db'),
-        name='test',timing={},topics={},camera_parameters={},lidar_parameters={},
-        lio_parameters={},rtabmap_parameters={},cloud_filter={},input_source=Inputs(),scan2d_parameters={},
-        fusion_parameters={} if fuse else None)
+    from rsim.drivers.mapping import MappingFactory
+    graph=MappingFactory(mounts=mounts,database=str(tmp_path/'map.db'), name='test',
+        timing={'lidar': {'offset_s': 0}}, scan2d_parameters={},
+        fusion_parameters={} if fuse else None).build()
     planar=graph.scan_odometry
     assert planar in (graph.fusion.children if fuse else graph.children)
     lio=next(child for child in graph.children if getattr(child,'package',None)=='super_lio')

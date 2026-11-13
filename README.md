@@ -137,6 +137,7 @@ async with Runtime(drive):
 
 ## 示例与验证
 
+- [纯 2D SLAM](examples/slam2d/README.md) 与 [独立导航 Notebook](examples/navigation2d/navigation.ipynb)：分别启动硬件、双路里程计、建图和导航；通过 RSim 命令保存/暂停地图、选点/预览导航，可选 RViz 桥接及手动优先仲裁。
 - [RGB 建图 Notebook](examples/mapping/mapping.ipynb)：激光几何与 RGB 上色、位姿、来源特征和 graphmap 导出。
 - [IMU 与配置组装 Notebook](examples/imu/imu_rig.ipynb)：Python/ROS2 两种采集方式、固定外参、共享的嵌套组合。
 - [底盘控制 Notebook](examples/control/chassis_motion.ipynb)：EKF 位姿、异步前进/后退/旋转；默认内存模拟，实机部分只发零速。
@@ -157,9 +158,9 @@ python -m pytest -q --junitxml=assets/tests.xml
 
 键盘及跨环境指令控制见 [解耦控制接口](docs/control.md)，跨机器 DDS 与 WSL 配置见 [远程控制](docs/remote-control.md)，示例按主题整理在 [examples 索引](examples/README.md)。服务由 `rsim.drivers.Chassis` 提供，无 ROS 客户端使用 `rsim.devices.Chassis`。
 
-轮速、完整姿态 IMU 与可选 2D ICP 可通过 [独立里程计组件](docs/odometry.md) 为控制与建图提供统一 Pose。原生 ROS 底盘配置见 [模板](examples/control/native_chassis.example.yaml)。
+轮速、完整姿态 IMU 与可选 2D ICP 可通过 [独立里程计组件](docs/odometry.md) 为控制与建图提供统一 Pose。原生 ROS 话题接入配置见 [模板](examples/control/chassis_topics.example.yaml)。
 
-[独立启动说明](docs/bringup.md) 提供底盘、WSL 控制窗口、传感器与 ROS2Topic 中继的 shell 入口：本地环境文件保存配置，tmux 管理后台运行与有序停止，默认只允许零速。
+[独立启动说明](docs/bringup.md) 提供底盘、WSL 控制窗口、传感器与 ROS2Topic 中继的 shell 入口：脚本旁的本地 `.env` 统一用 `RSIM_CONFIG` 选择启动 YAML，命令与 ROS 参数可写入配置，真实文件按 [configs 说明](configs/README.md)分类且不提交。tmux 管理后台运行与有序停止，默认只允许零速。
 
 ## 当前进程提供共享端口
 

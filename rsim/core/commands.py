@@ -194,7 +194,10 @@ class CommandSink(Generic[T]):
         if not self._active or self.producer._closed or self.producer._closing:
             raise ComponentError("command provider is closed")
         if not self.producer._runtime.accepting:
-            if _writer is None or command != self.fallback:
+            # Composite sinks forward the original envelope, including its
+            # deadline. An owner's fallback must survive that extra hop.
+            value = command.value if isinstance(command, CommandEnvelope) else command
+            if _writer is None or value != self.fallback:
                 raise ComponentError('runtime is stopping; only owner fallback is allowed')
         claim = self.producer._runtime._command_claims.get(self)
         if claim is not None and claim is not _writer:

@@ -59,7 +59,7 @@ async def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=Path(__file__).resolve().parents[2]/"configs/sensors.yaml")
+    parser.add_argument("--config", type=Path, default=Path(__file__).resolve().parents[2]/"configs/sensors/rig.yaml")
     parser.add_argument("--select", nargs="+", default=["imu"])
     parser.add_argument("--mode", choices=["serial", "ros2"], default="serial")
     parser.add_argument("--port")

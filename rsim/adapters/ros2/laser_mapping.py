@@ -2,6 +2,7 @@
 import asyncio
 from collections import deque
 import copy
+from dataclasses import replace
 import math
 from pathlib import Path
 import time
@@ -10,9 +11,11 @@ import numpy as np
 from graphmap.pose import Pose
 
 from rsim.core import PointCloud
+from rsim.core.signal import as_signal
+from .chassis import fill_ros2
 from .conversions import pointcloud_array, image_array
 from .mapping_output import pose_from_ros
-from .mapping_input import pose_transform
+from .mapping_input import pose_transform, rgb_message_fields
 
 
 def stamp_ns(message):
@@ -22,7 +25,7 @@ def stamp_ns(message):
 class LaserMappingIO:
     """ROS wiring only; geometry/provenance algorithms are injected by driver."""
     def __init__(self, *, ledger, pose_history, keyframe_type, camera_type, colorize,
-                 T_base_imu, camera_prefix, allocator=np.empty, max_rgb_dt_s=.06,
+                 T_base_imu, camera, camera_info, camera_offset_ns=0, allocator=np.empty, max_rgb_dt_s=.06,
                  keyframe_hz=2., rate_policy=None, occlusion_cell=2, occlusion_tolerance_m=.05,
                  fusion=None, max_wait_s=5., scan_capacity=128, image_capacity=300, rectify_rgb=False):
         if (max_rgb_dt_s <= 0 or not math.isfinite(keyframe_hz) or keyframe_hz <= 0
@@ -30,7 +33,10 @@ class LaserMappingIO:
             raise ValueError('mapping synchronization bounds must be positive')
         self.ledger, self.history = ledger, pose_history
         self.keyframe_type, self.camera_type, self.colorize = keyframe_type, camera_type, colorize
-        self.T_base_imu, self.camera_prefix, self.allocator = T_base_imu, camera_prefix, allocator
+        self.T_base_imu, self.allocator = T_base_imu, allocator
+        self.camera, self.camera_info = as_signal(camera), as_signal(camera_info)
+        self.camera_offset_ns = camera_offset_ns
+        self.camera_cursors = dict(camera=0, camera_info=0)
         self.fusion, self.max_wait_s = fusion, max_wait_s
         self.rectify_rgb = rectify_rgb
         self.rectification = None
@@ -65,7 +71,6 @@ class LaserMappingIO:
         from rtabmap_msgs.msg import MapData
         from rtabmap_msgs.srv import GetMap
         from tf2_ros import Buffer, TransformListener
-        from rclpy.qos import qos_profile_sensor_data
         self.owner = owner
         node, prefix = owner.ros.node, owner.prefix
         self.buffer = Buffer()
@@ -74,8 +79,6 @@ class LaserMappingIO:
         self.graph_client = node.create_client(GetMap, prefix+'/rtabmap/get_map_data')
         self.subscriptions = [
             node.create_subscription(CloudPose, prefix+'/lio/cloud_pose', self.scan, 16),
-            node.create_subscription(Image, self.camera_prefix+'/color/image_raw', self.image, qos_profile_sensor_data),
-            node.create_subscription(CameraInfo, self.camera_prefix+'/color/camera_info', self.calibration, qos_profile_sensor_data),
             node.create_subscription(MapData, prefix+'/mapData', self.graph, 20),
         ]
         self.publishers = {
@@ -92,6 +95,29 @@ class LaserMappingIO:
         self.owner.task('laser-rgb-input', self.submit_scan, hz=30)
         self.owner.task('mapping-graph-poll', self.poll, hz=30)
         self.owner.task('laser-rgb-map', self.process, hz=30)
+        self.owner.task('mapping-camera', self.update_camera, hz=100)
+
+    async def update_camera(self):
+        from sensor_msgs.msg import CameraInfo
+        for name, source in (('camera', self.camera), ('camera_info', self.camera_info)):
+            try:
+                newest = await source.get(timeout=0)
+            except TimeoutError:
+                continue
+            if newest.sequence <= self.camera_cursors[name]:
+                continue
+            for frame in source.frames:
+                if frame.sequence <= self.camera_cursors[name]:
+                    continue
+                if frame.clock != source.clock:
+                    raise ValueError('mapping camera clock changed')
+                self.camera_cursors[name] = frame.sequence
+                if name == 'camera':
+                    self.image(replace(frame, stamp_ns=frame.stamp_ns + self.camera_offset_ns, clock='ros:system'))
+                else:
+                    info = fill_ros2(CameraInfo(), frame.data)
+                    info.header.stamp.sec, info.header.stamp.nanosec = divmod(frame.stamp_ns + self.camera_offset_ns, 10**9)
+                    self.calibration(info)
 
     def scan(self, message):
         if len(self.scans) == self.scans.maxlen:
@@ -242,13 +268,13 @@ class LaserMappingIO:
             expired = time.monotonic()-arrival > self.max_wait_s
             scan_stamp = stamp_ns(scan.cloud)
             # Wait for one RGB sample beyond the scan time, so nearest is bilateral.
-            if stamp_ns(self.images[-1]) < scan_stamp and not expired:
+            if self.images[-1].stamp_ns < scan_stamp and not expired:
                 return
-            image = min(self.images, key=lambda value: abs(stamp_ns(value)-scan_stamp))
+            image = min(self.images, key=lambda value: abs(value.stamp_ns-scan_stamp))
             info, optical = self.info, self.optical
-            if info.header.frame_id != image.header.frame_id:
+            if info.header.frame_id != image.data.frame_id:
                 raise ValueError('RGB image and calibration have different optical frames')
-            image_stamp = stamp_ns(image)
+            image_stamp = image.stamp_ns
             if abs(image_stamp-scan_stamp) > self.max_dt_ns:
                 self.scans.popleft()
                 self.stats['unmatched_rgb'] += 1
@@ -283,10 +309,10 @@ class LaserMappingIO:
         xyz = np.column_stack([points[key] for key in 'xyz'])
         finite = np.isfinite(xyz).all(axis=1)
         xyz, intensity = xyz[finite], points['intensity'][finite]
-        rgb = image_array(image).pixels
-        if image.encoding == 'bgr8':
+        rgb = image.data.pixels
+        if image.data.encoding == 'bgr8':
             rgb = rgb[..., ::-1]
-        elif image.encoding != 'rgb8':
+        elif image.data.encoding != 'rgb8':
             raise ValueError('laser colorization requires rgb8 or bgr8')
         camera = self.camera_type(info.width, info.height, info.k, info.d, info.distortion_model)
         scan_pose = pose_from_ros(scan.pose, self.owner.frames.get('lio', self.owner.frames['odom']), self.T_base_imu.ego_frame)
@@ -300,6 +326,11 @@ class LaserMappingIO:
         self.pending[image_stamp] = observation
         # RTAB-Map rejects non-keyframes. Retain a bounded 30s acknowledgement window.
         self.pending = {key: value for key, value in self.pending.items() if image_stamp-key < 30*10**9}
+        # Encode only an accepted keyframe at the native RTAB input boundary.
+        # Retained camera Frames share the original pixel buffer with readers.
+        from sensor_msgs.msg import Image
+        image = fill_ros2(Image(), rgb_message_fields(image.data))
+        image.header.stamp.sec, image.header.stamp.nanosec = divmod(image_stamp, 10**9)
         if self.rectify_rgb:
             image, info = await asyncio.to_thread(self.rectify, image, info)
         self.publish_inputs(image, info, body, intensity, odom_pose, odom_cov)

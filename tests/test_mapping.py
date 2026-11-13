@@ -1,4 +1,5 @@
 from rsim.drivers.mapping import MappingFactory
+from rsim.core import Component
 import asyncio
 import time
 from types import SimpleNamespace
@@ -113,7 +114,7 @@ def test_mapping_configuration_requires_explicit_timing_and_keeps_clients_light(
     from rsim.config import load_mapper
     from rsim.drivers.mapping import Mapper
     with pytest.raises(ValueError, match='clock offsets'):
-        Mapper(connection={'host': 'test'}, lidar_ip='test',
+        Mapper(
                mounts=dict.fromkeys(('body_lidar', 'body_imu', 'body_camera'), {}),
                database=tmp_path/'map.db')
     recipe = tmp_path/'mapping.yaml'
@@ -127,11 +128,11 @@ def test_mapping_configuration_requires_explicit_timing_and_keeps_clients_light(
 def test_mapping_input_failure_and_gap_diagnostics(monkeypatch):
     from rsim.core import Component, PrimaryComponent
     from rsim.adapters.ros2 import mapping_input
-    bridge = SimpleNamespace(topic=lambda *args, **kwargs: PrimaryComponent())
-    inputs = mapping_input.MappingInputs(Component(), bridge, prefix='/test',
-        lidar_driver=Component(), camera_driver=Component(), mounts=[],
-        topics={'imu': '/imu', 'odom': '/odom', 'scan': '/scan'},
-        timing={'lidar': {'offset_s': 0}, 'chassis': {'offset_s': 0}}, cloud_filter={})
+    inputs = mapping_input.MappingInputs(Component(), prefix='/test',
+        sources={name: Component().signal(name, clock='ros:system') for name in
+                 ('imu', 'wheel', 'scan', 'lidar', 'camera', 'camera_info')},
+        mounts=[], lidar_frame='lidar', imu_frame='imu',
+        timing={'lidar': {'offset_s': 0}}, cloud_filter={})
     inputs.started = 0.
     monkeypatch.setattr(mapping_input.time, 'monotonic', lambda: 31.)
     inputs.record_received('lidar')
@@ -208,7 +209,7 @@ def test_atomic_laser_correction_health_ignores_delayed_replays(monkeypatch):
     inputs.ros, inputs.prefix = None, '/test'
     inputs.diagnostics = lambda: {}
     io = LaserMappingIO(ledger=MapLedger(), pose_history=None, keyframe_type=None,
-        camera_type=None, colorize=None, T_base_imu=Pose(), camera_prefix='/camera')
+        camera_type=None, colorize=None, T_base_imu=Pose(), camera=Component().signal('image', clock='ros:system'), camera_info=Component().signal('info', clock='ros:system'))
     output = MappingOutput(inputs, ports=MappingFactory.port_specs(), frames={}, T_base_imu=Pose(), database='test.db',
         assumptions={}, mapping=io)
     io.owner = output
@@ -254,16 +255,7 @@ def test_mapping_recipe_passes_native_parameters_and_transform(tmp_path, recorde
     from rsim.drivers.mapping import mapping_graph
     from rsim.core import Component
     from rsim.adapters.ros2 import RosContext
-    class Recorded(Component):
-        def __init__(self):
-            self.ros = RosContext()
-            super().__init__(self.ros)
-            self.prefix = '/rsim/test'
-
-        def diagnostics(self):
-            return {'source': 'recorded'}
-
-    source = Recorded() if recorded else None
+    source = Component().signal('imu', clock='ros:system') if recorded else None
     mounts = {
         'body_imu': dict(position=[0, 0, .04], rotation=[0, 0, 30], degrees=True,
                          wrd_frame='base_footprint', ego_frame='imu'),
@@ -271,11 +263,9 @@ def test_mapping_recipe_passes_native_parameters_and_transform(tmp_path, recorde
                            wrd_frame='base_footprint', ego_frame='lidar'),
         'body_camera': dict(wrd_frame='base_footprint', ego_frame='camera_link'),
     }
-    graph = mapping_graph(connection={} if recorded else {'host': 'test'}, lidar_ip='test', mounts=mounts,
-        database=str(tmp_path/'map.db'), name='test', timing={'lidar': {}, 'chassis': {}},
-        topics={}, camera_parameters={}, lidar_parameters={}, cloud_filter={},
-        lio_parameters={'lio.sensor.filter_rate': 7}, rtabmap_parameters={'Grid/3D': 'false'},
-        input_source=source, start_drivers=not recorded)
+    graph = MappingFactory(mounts=mounts, database=str(tmp_path/'map.db'), name='test',
+        timing={'lidar': {'offset_s': 0}}, lio_parameters={'lio.sensor.filter_rate': 7},
+        rtabmap_parameters={'Grid/3D': 'false'}).build(sources={'imu': source} if recorded else None)
     lio = next(child for child in graph.children if getattr(child, 'package', None) == 'super_lio')
     assert lio.parameters['lio.sensor.filter_rate'] == 7
     assert not any(k.startswith(('lio.wheel.', 'lio.planar.')) for k in lio.parameters)
@@ -296,13 +286,9 @@ def test_mapping_recipe_passes_native_parameters_and_transform(tmp_path, recorde
     assert params['Rtabmap/ImagesAlreadyRectified'] == 'true'
     assert params['gen_depth'] and params['Reg/Strategy'] == '2'
     assert lio.parameters['lio.output.cloud_pose']
-    if recorded:
-        assert graph.ingress is source and graph.ros is source.ros
-        assert list(source.children) == [source.ros]
-        assert {getattr(child, 'package', None) for child in graph.children} == {None, 'super_lio', 'rtabmap_slam'}
-    else:
-        camera = next(child for child in graph.ingress.children if getattr(child, 'package', None) == 'realsense2_camera')
-        assert not camera.parameters['enable_depth']
+    assert graph.ingress.sources['imu'] is source if recorded else not graph.ingress.relay_imu
+    assert lio.parameters['lio.ros.imu_topic'] == ('/rsim/test/imu' if recorded else '/rsim/chassis/imu/data')
+    assert {getattr(child, 'package', None) for child in graph.children} == {None, 'super_lio', 'rtabmap_slam'}
 
 
 @pytest.mark.parametrize('override', [{'Mem/RehearsalSimilarity': '0.6'}, {'Mem/ReduceGraph': 'true'}])
@@ -312,10 +298,8 @@ def test_native_keyframe_merging_cannot_silently_change_laser_source_identity(tm
     mounts = {name: dict(wrd_frame='base_footprint', ego_frame=child)
               for name, child in [('body_imu', 'imu'), ('body_lidar', 'lidar'), ('body_camera', 'camera_link')]}
     with pytest.raises(ValueError, match='stable laser provenance'):
-        mapping_graph(connection={'host': 'test'}, lidar_ip='test', mounts=mounts,
-            database=str(tmp_path/'map.db'), name='test', timing={'lidar': {}, 'chassis': {}},
-            topics={}, camera_parameters={}, lidar_parameters={}, cloud_filter={},
-            lio_parameters={}, rtabmap_parameters=override)
+        MappingFactory(mounts=mounts, database=str(tmp_path/'map.db'),
+            timing={'lidar': {'offset_s': 0}}, rtabmap_parameters=override).build()
 
 
 def test_native_graph_acknowledges_sources_and_applies_individual_pose_updates(tmp_path):
@@ -329,7 +313,7 @@ def test_native_graph_acknowledges_sources_and_applies_individual_pose_updates(t
     ledger = MapLedger()
     io = LaserMappingIO(ledger=ledger, pose_history=PoseHistory(), keyframe_type=LaserKeyframe,
         camera_type=PinholeCamera, colorize=colorize_laser,
-        T_base_imu=Pose(wrd_frame='base', ego_frame='imu'), camera_prefix='/camera')
+        T_base_imu=Pose(wrd_frame='base', ego_frame='imu'), camera=Component().signal('image', clock='ros:system'), camera_info=Component().signal('info', clock='ros:system'))
     owner = SimpleNamespace(frames=dict(map='map', odom='odom', base='base'),
         database=str(tmp_path/'map.db'), latest={}, correction=None,
         correction_revision={})
@@ -401,7 +385,7 @@ def test_streaming_graph_is_only_a_notification_until_complete_service_replies()
     from rsim.adapters.ros2.laser_mapping import LaserMappingIO
     from rsim.components.mapping import MapLedger
     io = LaserMappingIO(ledger=MapLedger(), pose_history=None, keyframe_type=None,
-        camera_type=None, colorize=None, T_base_imu=Pose(), camera_prefix='/camera')
+        camera_type=None, colorize=None, T_base_imu=Pose(), camera=Component().signal('image', clock='ros:system'), camera_info=Component().signal('info', clock='ros:system'))
     future, requests = Future(), []
     def call(request):
         requests.append(request)
@@ -438,7 +422,7 @@ def test_slow_map_rebuild_does_not_block_input_or_graph_polling(tmp_path):
         return {}
     ledger.snapshot = snapshot
     io = LaserMappingIO(ledger=ledger, pose_history=None, keyframe_type=None,
-        camera_type=None, colorize=None, T_base_imu=Pose(), camera_prefix='/camera')
+        camera_type=None, colorize=None, T_base_imu=Pose(), camera=Component().signal('image', clock='ros:system'), camera_info=Component().signal('info', clock='ros:system'))
     async def submit():
         ticks['input'] += 1
     def poll():
@@ -449,6 +433,9 @@ def test_slow_map_rebuild_does_not_block_input_or_graph_polling(tmp_path):
 
     class Owner(Component):
         database = str(tmp_path/'map.db')
+        def __init__(self):
+            super().__init__(inputs=(io.camera, io.camera_info))
+
         async def open(self):
             io.owner = self
             io.start_tasks()
@@ -475,7 +462,7 @@ def test_expired_scans_are_dropped_before_waiting_for_rgb(monkeypatch):
     from graphmap.pose import Pose
     from rsim.adapters.ros2.laser_mapping import LaserMappingIO
     io = LaserMappingIO(ledger=None, pose_history=None, keyframe_type=None,
-        camera_type=None, colorize=None, T_base_imu=Pose(), camera_prefix='/camera', max_wait_s=5)
+        camera_type=None, colorize=None, T_base_imu=Pose(), camera=Component().signal('image', clock='ros:system'), camera_info=Component().signal('info', clock='ros:system'), max_wait_s=5)
     io.scans.extend([('old', 1.), ('fresh', 9.)])
     monkeypatch.setattr(time, 'monotonic', lambda: 10.)
     asyncio.run(io.submit_scan())

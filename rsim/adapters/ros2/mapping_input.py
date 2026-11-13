@@ -7,7 +7,6 @@ import numpy as np
 
 from rsim.core import Component, Image, PointCloud
 from rsim.core.signal import as_signal
-from .conversions import pointcloud_array
 from .chassis import fill_ros2
 
 
@@ -111,129 +110,106 @@ def rgb_message_fields(image):
 
 
 class MappingInputs(Component):
-    """Local ROS or optional ROS1 ingress, timed lidar and fixed sensor TF."""
-    def __init__(self, ros, bridge, *, prefix, lidar_driver, camera_driver,
-                 mounts, topics, timing, cloud_filter, history=512, sources=None, camera_prefix=None):
-        self.ros, self.bridge, self.prefix = ros, bridge, prefix
-        self.mounts, self.topics, self.cloud_filter = mounts, topics, cloud_filter
-        sources = dict(sources or {})
-        if set(sources) - {'imu', 'wheel', 'scan', 'lidar', 'camera', 'camera_info'}:
-            raise ValueError('unknown injected mapping source')
-        if ('camera' in sources) != ('camera_info' in sources):
-            raise ValueError('camera source requires image and calibration Signals')
-        self.extra_sources = {name: as_signal(value) for name, value in sources.items()
-                              if name in ('lidar', 'camera', 'camera_info')}
-        if any(as_signal(value).clock not in (None, 'ros:system') for name, value in sources.items()
-               if name in ('imu', 'wheel', 'scan')):
-            raise ValueError('injected chassis sources require ROS system time')
-        if 'camera' in self.extra_sources:
-            clock = self.extra_sources['camera'].clock
-            if clock != self.extra_sources['camera_info'].clock:
-                raise ValueError('camera and camera_info must use one source clock')
-            if clock not in (None, 'ros:system') and 'camera' not in timing:
-                raise ValueError('device camera clock requires explicit camera timing')
+    """Signal consumers at the Super-LIO boundary, plus fixed sensor TF.
+
+    Source ownership and fan-out belong to the driver graph. No subscriptions,
+    hardware launchers, or intermediate wheel/scan/camera topics live here.
+    """
+    def __init__(self, ros, *, prefix, sources, mounts, lidar_frame, imu_frame,
+                 timing, cloud_filter, imu_topic=None):
+        self.sources = {name: as_signal(value) for name, value in sources.items()}
+        required = {'imu', 'wheel', 'scan', 'lidar', 'camera', 'camera_info'}
+        if set(self.sources) != required:
+            raise ValueError(f'mapping requires Signals: {sorted(required)}')
+        for name in ('imu', 'wheel', 'scan'):
+            if self.sources[name].clock != 'ros:system':
+                raise ValueError('chassis sources require ROS system time')
+        clock = self.sources['camera'].clock
+        if clock != self.sources['camera_info'].clock:
+            raise ValueError('camera and camera_info must use one source clock')
+        if clock != 'ros:system' and 'camera' not in timing:
+            raise ValueError('device camera clock requires explicit camera timing')
+        super().__init__(ros, inputs=tuple(self.sources.values()))
+        self.ros, self.prefix, self.mounts = ros, prefix, mounts
+        self.lidar_frame, self.imu_frame = lidar_frame, imu_frame
+        self.relay_imu = imu_topic is None
+        self.imu_topic = imu_topic or prefix + '/imu'
+        self.cloud_filter = cloud_filter
         self.camera_offset_ns = round(timing.get('camera', {}).get('offset_s', 0.) * 1e9)
-        self.camera_prefix = camera_prefix
-        self.remote = {
-            'imu': bridge.topic(topics['imu'], 'sensor_msgs/Imu', hz=500, history=history),
-            'wheel_odom': bridge.topic(topics['odom'], 'nav_msgs/Odometry', hz=100, history=64),
-            'scan': bridge.topic(topics['scan'], 'sensor_msgs/LaserScan', hz=30, history=16),
-        } if bridge is not None else {}
-        if bridge is None:
-            from .sensor import RosSensor
-            if timing['chassis'].get('offset_s') != 0:
-                raise ValueError('native ROS chassis timestamps require offset_s=0')
-            self.remote = {name: RosSensor(topics[key], kind, ros=ros,
-                clock='ros:system', hz=500, history=history,
-                queue_size=history if name == 'imu' else 2,
-                batch_size=32 if name == 'imu' else 1) for name, key, kind in
-                (('imu', 'imu', 'imu'), ('wheel_odom', 'odom', 'odom'), ('scan', 'scan', 'scan'))}
-        self.remote.update({('wheel_odom' if name == 'wheel' else name): as_signal(value)
-                            for name, value in sources.items() if name in ('wheel', 'imu', 'scan')})
-        super().__init__(ros, *(driver for driver in (lidar_driver, camera_driver) if driver is not None),
-                         inputs=(*tuple(as_signal(source) for source in self.remote.values()), *self.extra_sources.values()))
         self.lidar_clock = ClockAlignment(**timing['lidar'])
-        self.chassis_clock = ClockAlignment(**timing['chassis'])
         self.pending = deque(maxlen=4)
-        self.last = dict.fromkeys((*self.remote, *self.extra_sources), 0)
-        self.counts = dict.fromkeys(('lidar', *self.remote), 0)
-        self.received = {}
-        self.max_gap = {}
-        self.source_stamps = {}
-        self.max_source_gap = {}
+        self.last = dict.fromkeys(self.sources, 0)
+        self.counts = dict.fromkeys(self.sources, 0)
+        self.received, self.max_gap, self.source_stamps, self.max_source_gap = {}, {}, {}, {}
         self.dropped = 0
         self.publishers = {}
 
     async def open(self):
-        from nav_msgs.msg import Odometry
-        from sensor_msgs.msg import Imu, LaserScan, PointCloud2, Image as RosImage, CameraInfo
+        from sensor_msgs.msg import Imu, PointCloud2
         from rclpy.qos import qos_profile_sensor_data, QoSProfile
         from tf2_ros import StaticTransformBroadcaster
-        self.ros = self.dependencies[0]
         node = self.ros.node
-        self.types = {'imu': Imu, 'wheel_odom': Odometry, 'scan': LaserScan}
-        for name, cls in dict(self.types, lidar=PointCloud2).items():
-            self.publishers[name] = node.create_publisher(cls, self.prefix + '/' + name,
-                QoSProfile(depth=4) if name == 'lidar' else qos_profile_sensor_data)
-        if 'camera' in self.extra_sources:
-            self.types.update(camera=RosImage, camera_info=CameraInfo)
-            for name, suffix in (('camera', '/color/image_raw'), ('camera_info', '/color/camera_info')):
-                self.publishers[name] = node.create_publisher(self.types[name], self.camera_prefix + suffix, qos_profile_sensor_data)
+        self.publishers['lidar'] = node.create_publisher(PointCloud2, self.prefix + '/lidar', QoSProfile(depth=4))
+        if self.relay_imu:
+            self.imu_type = Imu
+            self.publishers['imu'] = node.create_publisher(Imu, self.imu_topic, qos_profile_sensor_data)
         self.static_tf = StaticTransformBroadcaster(node)
         self.static_tf.sendTransform([pose_transform(pose) for pose in self.mounts])
-        def receive(msg):
-            if len(self.pending) == self.pending.maxlen:
-                self.dropped += 1
-            self.pending.append((msg, time.time()))
-            self.record_received('lidar')
-        if 'lidar' not in self.extra_sources:
-            self.subscription = node.create_subscription(PointCloud2, self.topics.get('points', self.prefix + '/raw/points'),
-                                                           receive, QoSProfile(depth=4))
-        # Seyond publishes reliably. Request retransmission for these multi-MB
-        # clouds: best-effort fragment loss otherwise drops the entire scan.
         self.started = time.monotonic()
+        self.task('native-inputs', self.update, hz=500)
         self.task('lidar-time', self.lidar, hz=100)
-        self.task('chassis-ingress', self.chassis, hz=500)
-        if self.extra_sources:
-            self.task('shared-mapping-inputs', self.shared_inputs, hz=100)
         self.task('input-health', self.health, hz=2)
 
-    async def shared_inputs(self):
-        for name, source in self.extra_sources.items():
-            if source.frames:
-                await source.get(timeout=.01)
+    async def update(self):
+        for name, source in self.sources.items():
+            # get() checks producer failure even when history is retained. The
+            # zero timeout only skips sources that have not published yet.
+            try:
+                newest = await source.get(timeout=0)
+            except TimeoutError:
+                continue
+            if newest.sequence <= self.last[name]:
+                continue
             for frame in source.frames:
                 if frame.sequence <= self.last[name]:
                     continue
-                if source.clock is not None and frame.clock != source.clock:
+                if frame.clock != source.clock:
                     raise ValueError('mapping source clock changed')
+                previous = self.source_stamps.get(name)
+                if previous is not None:
+                    gap = (frame.stamp_ns - previous) * 1e-9
+                    if name == 'imu' and gap <= 0:
+                        raise ValueError('mapping IMU source clock moved backwards or repeated')
+                    self.max_source_gap[name] = max(self.max_source_gap.get(name, 0.), gap)
+                self.source_stamps[name] = frame.stamp_ns
                 self.last[name] = frame.sequence
+                self.counts[name] += 1
                 self.record_received(name)
                 if name == 'lidar':
-                    if not isinstance(frame.data, PointCloud) or frame.data.frame_id != self.topics['lidar_frame']:
+                    if not isinstance(frame.data, PointCloud) or frame.data.frame_id != self.lidar_frame:
                         raise ValueError('mapping lidar source requires PointCloud in its configured mount frame')
                     if len(self.pending) == self.pending.maxlen:
                         self.dropped += 1
-                    self.pending.append((frame.data, frame.received_ns * 1e-9))
-                else:
-                    values = rgb_message_fields(frame.data) if name == 'camera' else frame.data
-                    message = fill_ros2(self.types[name](), values)
-                    message.header.stamp.sec, message.header.stamp.nanosec = divmod(frame.stamp_ns + self.camera_offset_ns, 10**9)
-                    self.publishers[name].publish(message)
-                    self.counts[name] = self.counts.get(name, 0) + 1
+                    self.pending.append(frame)
+                elif name == 'imu':
+                    if frame.data['header']['frame_id'] != self.imu_frame:
+                        raise ValueError('IMU frame differs from configured mount')
+                    if self.relay_imu:
+                        msg = fill_ros2(self.imu_type(), frame.data)
+                        msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(frame.stamp_ns, 10**9)
+                        self.publishers['imu'].publish(msg)
 
     async def lidar(self):
         if not self.pending:
             return
         from sensor_msgs.msg import PointCloud2, PointField
-        msg, received = self.pending.popleft()
-        points = msg.points if isinstance(msg, PointCloud) else pointcloud_array(msg).points
-        data, start, end = await asyncio.to_thread(timed_points, points, **self.cloud_filter)
-        mapped_end = self.lidar_clock.observe(end, received)
+        frame = self.pending.popleft()
+        data, start, end = await asyncio.to_thread(timed_points, frame.data.points, **self.cloud_filter)
+        mapped_end = self.lidar_clock.observe(end, frame.received_ns * 1e-9)
         if mapped_end is None or len(data) < 20:
             return
         cloud = PointCloud2()
-        cloud.header.frame_id = self.topics['lidar_frame']
+        cloud.header.frame_id = self.lidar_frame
         cloud.header.stamp = ros_stamp(start + self.lidar_clock.offset)
         cloud.height, cloud.width = 1, len(data)
         cloud.is_dense = True
@@ -242,38 +218,6 @@ class MappingInputs(Component):
                                    datatype=PointField.FLOAT32, count=1) for name in data.dtype.names]
         cloud.data = data.tobytes()
         self.publishers['lidar'].publish(cloud)
-        self.counts['lidar'] += 1
-
-    async def chassis(self):
-        for name, source in self.remote.items():
-            source = as_signal(source)
-            if source.frames:
-                await source.get(timeout=.01)
-            for frame in source.frames:
-                if frame.sequence <= self.last[name]:
-                    continue
-                self.last[name] = frame.sequence
-                self.record_received(name)
-                previous = self.source_stamps.get(name)
-                if previous is not None:
-                    self.max_source_gap[name] = max(self.max_source_gap.get(name, 0.),
-                                                    (frame.stamp_ns-previous)*1e-9)
-                self.source_stamps[name] = frame.stamp_ns
-                source_time = frame.stamp_ns * 1e-9
-                if name == 'imu':
-                    target = self.chassis_clock.observe(source_time, frame.received_ns * 1e-9)
-                    if target is None:
-                        continue
-                elif self.chassis_clock.offset is None:
-                    continue
-                target = source_time + self.chassis_clock.offset
-                msg = fill_ros2(self.types[name](), frame.data)
-                msg.header.stamp = ros_stamp(target)
-                if name == 'imu':
-                    # Use rate/acceleration only; do not fuse uncalibrated magnetic heading.
-                    msg.header.frame_id = self.topics['imu_frame']
-                self.publishers[name].publish(msg)
-                self.counts[name] += 1
 
     async def health(self):
         if time.monotonic() - self.started < 30:
@@ -290,15 +234,13 @@ class MappingInputs(Component):
 
     def diagnostics(self):
         return dict(counts=dict(self.counts), lidar_clock=self.lidar_clock.report(),
-                    chassis_clock=self.chassis_clock.report(), dropped_lidar=self.dropped,
+                    dropped_lidar=self.dropped, native_imu_topic=self.imu_topic,
                     input_age_s={key: time.monotonic() - value for key, value in self.received.items()},
                     max_input_gap_s=dict(self.max_gap), max_source_gap_s=dict(self.max_source_gap),
-                    source_queue_drops={key: source.dropped for key, source in self.remote.items()
-                                        if hasattr(source, 'dropped')})
+                    source_queue_drops={key: source.producer.dropped for key, source in self.sources.items()
+                                        if hasattr(source.producer, 'dropped')})
 
     async def close(self):
-        if hasattr(self, 'subscription'):
-            self.ros.node.destroy_subscription(self.subscription)
         for publisher in self.publishers.values():
             self.ros.node.destroy_publisher(publisher)
         if hasattr(self, 'static_tf'):

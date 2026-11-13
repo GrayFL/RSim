@@ -28,7 +28,7 @@ export CYCLONEDDS_URI="file://$PWD/examples/control/cyclonedds.remote.xml"
 export RSIM_DDS_EXTERNAL_IP="<对端可访问的映射地址>"
 ```
 
-模板用 Cyclone 的 `ExternalNetworkAddress` 公布这个地址，仍在 `RSIM_DDS_LOCAL_IP` 对应网卡收发；另一端的 `RSIM_DDS_PEER_IP` 填该映射地址。未设置时默认为 `auto`，保持原行为。使用启动脚本时，将变量写入该机器的 `configs/remote.env` 或 `configs/chassis.env`。该选项不会自动建立 NAT 或端口转发：必须先确认发送到映射地址的 UDP 包能到达目标机上相同端口的监听程序；仅能从内向外访问的 NAT 不够。参见 [Cyclone 外部地址配置](https://cyclonedds.io/docs/cyclonedds/latest/config/config_file_reference.html#cyclonedds-domain-general-externalnetworkaddress)。
+模板用 Cyclone 的 `ExternalNetworkAddress` 公布这个地址，仍在 `RSIM_DDS_LOCAL_IP` 对应网卡收发；另一端的 `RSIM_DDS_PEER_IP` 填该映射地址。未设置时默认为 `auto`，保持原行为。使用启动脚本时，将变量写入该机器的 `configs/launch/remote.yaml` 或 `configs/launch/chassis.yaml` 的 `environment`。该选项不会自动建立 NAT 或端口转发：必须先确认发送到映射地址的 UDP 包能到达目标机上相同端口的监听程序；仅能从内向外访问的 NAT 不够。参见 [Cyclone 外部地址配置](https://cyclonedds.io/docs/cyclonedds/latest/config/config_file_reference.html#cyclonedds-domain-general-externalnetworkaddress)。
 
 上述命令让模板只作用于 domain 42，避免改变其他 domain 的 DDS 配置。`RSIM_DDS_DOMAIN` 只改变 XML 适用范围，**不代替 CLI 的 `--domain`**；两端两处必须一致。不要为此修改硬件 ROS 的 `ROS_DOMAIN_ID`。服务名两端也必须一致，示例均为默认的 `chassis`。
 
@@ -66,7 +66,7 @@ async with Runtime(chassis):
     await chassis.rotate(yaw_deg=0)
 ```
 
-实机将服务命令替换为 `python -m rsim.apps.chassis_service --config configs/chassis_topics.yaml --domain 42`，默认禁止非零运动。需要实际运动时再加 `--enable-motion`，并去掉客户端 `--dry-run`。服务端话题与独立硬件启动配置见 [启动说明](bringup.md)；控制参数和生命周期见 [控制接口](control.md)。
+实机将服务命令替换为 `python -m rsim.apps.chassis_service --config configs/control/chassis.yaml --domain 42`，默认禁止非零运动。需要实际运动时再加 `--enable-motion`，并去掉客户端 `--dry-run`。服务端话题与独立硬件启动配置见 [启动说明](bringup.md)；控制参数和生命周期见 [控制接口](control.md)。
 
 ## WSL 和键盘
 

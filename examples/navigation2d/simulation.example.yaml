@@ -1,0 +1,21 @@
+schema_version: 1
+navigation2d:
+  footprint: {length: 0.45, width: 0.38, margin: 0.08, offset_x: 0.0}
+  track: 0.32
+  motion_enabled: true
+  geometry_confirmed: true
+  odom_frame: odom_2d
+  tf: {topic: /rsim/navigation2d/tf, static_topic: /rsim/navigation2d/tf_static}
+  planner: voronoi  # Or rrt (RRT-Connect).
+  max_linear: 0.18
+  max_angular: 0.8
+  max_distance: 2.0
+  min_goal_distance: 0.6
+  goal_clearance: 0.12
+  phase_timeout: 120
+  dynamics:
+    drive_acceleration: 0.5
+    brake_acceleration: 0.6
+    yaw_acceleration: 1.5
+    linear_jerk: 2.0
+    yaw_jerk: 5.0

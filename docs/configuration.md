@@ -6,11 +6,11 @@
 from rsim import Runtime
 from rsim.config import load_rig
 
-rig = load_rig("configs/sensors.yaml", select="imu")
+rig = load_rig("configs/sensors/rig.yaml", select="imu")
 async with Runtime(rig):
     frame = await rig["imu"].imu.get(timeout=15)
 
-rig = load_rig("configs/sensors.yaml", select="robot")
+rig = load_rig("configs/sensors/rig.yaml", select="robot")
 assert rig["robot"]["perception"]["imu"] is rig["inertial"]["imu"]
 T_rgb_lidar = rig.transform("rgb", "lidar3d")   # LiDAR 点 -> 相机 FLU 坐标
 ```
@@ -50,14 +50,14 @@ rsim:
     robot: [perception, inertial]
 ```
 
-`geometry_file` 相对于当前 YAML 所在目录解析，其 `sensor_params.rgb` 等块可包含 position、rotation 和其他相机参数；本层读取 position/rotation，不把参考内参自动覆盖到硬件驱动。也可以直接在当前文件的 `sensor_params` 中存放几何信息。旧配置的 ROS1 `sensors.module` 名称不会被动态导入；新增 `rsim.sensors` 明确列出本库驱动工厂。
+`geometry_file` 相对于当前 YAML 所在目录解析，其 `sensor_params.rgb` 等块可包含 position、rotation 和其他相机参数；本层读取 position/rotation，不把参考内参自动覆盖到硬件驱动。也可以直接在当前文件的 `sensor_params` 中存放几何信息。`rsim.sensors` 明确列出本库驱动工厂。
 
 内置驱动名为 `d435`、`robinw`、`camera`、`hipnuc`。`parameters` 是相应工厂的参数字典，原生 ROS 参数仍放在它内部的 `parameters` / `ros_args`。可用 `factories={name: callable}` 显式注入其他 Component 工厂；不执行 YAML 指定的任意模块或类。重复 YAML 键、未知驱动、循环分组、缺失引用或错误几何会报错。
 
 运行时覆盖无需改写参考配置：
 
 ```python
-rig = load_rig("configs/sensors.yaml", select=["imu"],
+rig = load_rig("configs/sensors/rig.yaml", select=["imu"],
                overrides={"imu": {"mode": "ros2", "port": serial_device,
                                   "parameters": {"timeout": 5.0}}})
 ```
@@ -87,4 +87,4 @@ python -m examples.imu.imu_rig --mode ros2
 python -m examples.imu.imu_rig --select robot --frames 30
 ```
 
-默认只读取 IMU，不依赖底盘在线。配置示例见 `configs/sensors.yaml`，交互示例见 [Notebook](../examples/imu/imu_rig.ipynb)；程序报告和采样数组保存到根目录 assets。各个传感器保留自己的时间域，此处的组合不会自动完成跨设备时钟同步或融合。
+默认只读取 IMU，不依赖底盘在线。配置示例见 `configs/sensors/rig.yaml`，交互示例见 [Notebook](../examples/imu/imu_rig.ipynb)；程序报告和采样数组保存到根目录 assets。各个传感器保留自己的时间域，此处的组合不会自动完成跨设备时钟同步或融合。

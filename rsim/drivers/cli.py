@@ -30,8 +30,13 @@ def _parse_args(argv=None):
     parser.add_argument("device", choices=("d435", "robin", "camera", "imu", "stm32", "ros-topic", "bluesea"))
     parser.add_argument("--port", help="Serial port; required for STM32 and BlueSea, IMU can discover one CP210x")
     parser.add_argument("--topic", help="Absolute ROS 2 topic for ros-topic relay or BlueSea scan")
-    parser.add_argument("--kind", choices=("imu", "scan", "odom", "state"),
+    parser.add_argument("--kind", choices=("imu", "scan", "odom", "state", "points", "image", "camera_info"),
                         help="ROS 2 message kind for ros-topic relay")
+    parser.add_argument("--queue-size", type=int, help="ros-topic receive queue capacity, independent of history")
+    parser.add_argument("--batch-size", type=int, help="ros-topic maximum conversion batch")
+    parser.add_argument("--hz", type=float, help="ros-topic conversion scheduling rate")
+    parser.add_argument("--reliability", choices=("best_effort", "reliable"), help="ros-topic subscription QoS")
+    parser.add_argument("--clock", help="ros-topic source clock domain (default: ros:system)")
     parser.add_argument("--baudrate", type=int, help="Serial baud; omitted uses the device factory default")
     parser.add_argument("--imu-mode", choices=("serial", "ros2"), default="serial")
     parser.add_argument("--frame-id", default="hipnuc_imu")
@@ -50,6 +55,9 @@ def _parse_args(argv=None):
     parser.add_argument("--domain", type=int, default=None)
     parser.add_argument("--log-path", type=Path)
     args = parser.parse_args(argv[:split])
+    if args.device != 'ros-topic' and any(getattr(args, name) is not None
+            for name in ('queue_size', 'batch_size', 'hz', 'reliability', 'clock')):
+        parser.error('--queue-size/--batch-size/--hz/--reliability/--clock apply only to ros-topic')
     if args.device == "robin" and not args.ip and not ros_args:
         parser.error("robin requires --ip or a native lidar_ip parameter")
     if args.device == "camera" and ros_args:
@@ -102,7 +110,9 @@ def _sensor_from_args(args):
         return STM32(args.port, history=args.history, ros_args=args.ros_args, log_path=args.log_path,
                      parameters={} if args.baudrate is None else {'baudrate': args.baudrate})
     elif args.device == "ros-topic":
-        return ROS2Topic(args.topic, args.kind, **common)
+        settings = {name: getattr(args, name) for name in ('queue_size', 'batch_size', 'hz', 'reliability', 'clock')
+                    if getattr(args, name) is not None}
+        return ROS2Topic(args.topic, args.kind, **common, **settings)
     elif args.device == "bluesea":
         return BlueSea(args.port, topic=args.topic or "/rsim/chassis/scan_raw",
                        ros_args=args.ros_args, log_path=args.log_path, **common)

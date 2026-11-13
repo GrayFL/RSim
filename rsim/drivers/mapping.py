@@ -1,15 +1,20 @@
 """Super-LIO/RTAB recipes with local schema and explicit persistent ownership."""
-from dataclasses import asdict, dataclass, field, fields, is_dataclass
-import hashlib
+from dataclasses import dataclass, field
 from pathlib import Path
 import re
 from typing import ClassVar
 
 from rsim.devices.mapping import MappingSave, MappingClient
 from rsim.runtime.sharing import PortSpec, SharedProvider, validate_component_ports
-from .configuration import (absolute_name, connect_source, fingerprint, freeze_fields, from_config,
-                            mount_data, plain, positive, read_config, require_keys,
-                            source_reference, validate_resources, shared_ros_context)
+from .configuration import (connect_source, fingerprint, freeze_fields, from_config,
+                            mount_data, plain, positive, require_keys,
+                            source_reference, shared_ros_context)
+
+
+SOURCE_KINDS = dict(imu='imu', wheel='odom', scan='scan', lidar='points', camera='image', camera_info='camera_info')
+DEFAULT_TOPICS = dict(imu='/rsim/chassis/imu/data', wheel='/rsim/chassis/odom', scan='/rsim/chassis/scan',
+                      lidar='/iv_points', camera='/rsim/d435/color/image_raw',
+                      camera_info='/rsim/d435/color/camera_info')
 
 
 class MappingProvider(MappingSave, SharedProvider):
@@ -23,30 +28,21 @@ class MappingFactory:
     name: str = 'mapping'
     history: int = 3
     sources: object = None
-    connection: object = None
-    lidar_ip: str | None = None
     timing: object = None
     allow_estimated_timing: bool = False
-    topics: object = None
-    camera_parameters: object = None
-    lidar_parameters: object = None
     lio_parameters: object = None
     rtabmap_parameters: object = None
     cloud_filter: object = None
     map_options: object = None
     scan2d_parameters: object = None
     fusion_parameters: object = None
-    start_drivers: bool = False
     database_policy: str = 'new'
     directory: str | None = field(default=None, metadata={'fingerprint': False})
-    geometry_file: str | None = None
     schema_version: int = 1
-    _resources: object = field(init=False, repr=False)
-    FACTORY_VERSION: ClassVar[str] = 'mapping-factory-v2'
+    FACTORY_VERSION: ClassVar[str] = 'mapping-factory-v3'
     INTERFACE_VERSION: ClassVar[str] = 'mapping-ports-v2'
 
     def __post_init__(self):
-        from rsim.adapters.ros1 import SSHConfig
         from rsim.adapters.ros2.arguments import GeneratedParameters
         from rsim.adapters.ros2.mapping_input import ClockAlignment
         if type(self.schema_version) is not int or self.schema_version != 1:
@@ -54,9 +50,8 @@ class MappingFactory:
         if not isinstance(self.name, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', self.name):
             raise ValueError('mapping name must be a ROS-compatible identifier')
         positive(self.history, 'history', integer=True)
-        for name in ('start_drivers', 'allow_estimated_timing'):
-            if type(getattr(self, name)) is not bool:
-                raise ValueError(name + ' must be boolean')
+        if type(self.allow_estimated_timing) is not bool:
+            raise ValueError('allow_estimated_timing must be boolean')
         if self.database_policy != 'new':
             raise ValueError('database_policy must be new; native-map relocalization is not implicit')
         if not isinstance(self.database, (str, Path)) or not str(self.database):
@@ -64,60 +59,31 @@ class MappingFactory:
         database = str(Path(self.database).expanduser().resolve())
         object.__setattr__(self, 'database', database)
         object.__setattr__(self, 'directory', str(Path(self.directory or Path(database).parent).expanduser().resolve()))
-        connection = asdict(self.connection) if is_dataclass(self.connection) else self.connection
-        if connection is not None:
-            require_keys(connection, (f.name for f in fields(SSHConfig)), 'connection')
-            SSHConfig(**plain(connection)).command()
-        object.__setattr__(self, 'connection', connection)
-        require_keys(self.timing or {}, ('lidar', 'chassis', 'camera'), 'timing')
+        require_keys(self.timing or {}, ('lidar', 'camera'), 'timing')
         camera_timing = dict((self.timing or {}).get('camera', {}))
-        timing = {name: dict((self.timing or {}).get(name, {})) for name in ('lidar', 'chassis')}
-        if connection is None:
-            timing['chassis'].setdefault('offset_s', 0.)
-        if not self.allow_estimated_timing and any(value.get('offset_s') is None for value in timing.values()):
+        timing = {'lidar': dict((self.timing or {}).get('lidar', {}))}
+        if not self.allow_estimated_timing and timing['lidar'].get('offset_s') is None:
             raise ValueError('supply measured clock offsets or explicitly allow_estimated_timing')
-        for name, values in timing.items():
-            require_keys(values, ('offset_s', 'samples'), name + ' timing')
-            positive(values.get('samples', 20), name + ' samples', integer=True)
-            ClockAlignment(**values)
-        if connection is None and timing['chassis']['offset_s'] != 0:
-            raise ValueError('native ROS chassis timestamps require offset_s=0')
+        require_keys(timing['lidar'], ('offset_s', 'samples'), 'lidar timing')
+        ClockAlignment(**timing['lidar'])
         object.__setattr__(self, 'timing', timing)
-        resources = {}
         mounts = dict(self.mounts or {})
-        if self.geometry_file is not None:
-            path = Path(self.geometry_file).expanduser().resolve(strict=True)
-            geometry = read_config(path)['sensor_params']
-            resources[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
-            object.__setattr__(self, 'geometry_file', str(path))
-            for name, source, child in (('body_lidar', 'lidar3d', 'mapping_lidar'), ('body_camera', 'rgb', 'camera_link')):
-                original = geometry[source]
-                mounts.setdefault(name, dict(position=original['position'], rotation=original['rotation'],
-                    degrees=True, wrd_frame='base_footprint', ego_frame=child))
         required = {'body_lidar', 'body_imu', 'body_camera'} | ({'body_scan'} if self.scan2d_parameters is not None else set())
         if set(mounts) != required:
             raise ValueError(f'mapping needs mounts: {sorted(required)}')
         mounts = {name: mount_data(value, name=name, base='base_footprint') for name, value in mounts.items()}
         object.__setattr__(self, 'mounts', mounts)
-        object.__setattr__(self, '_resources', resources)
         if self.fusion_parameters is not None and self.scan2d_parameters is None:
             raise ValueError('mapping fusion requires scan2d_parameters and body_scan')
-        if not self.start_drivers and (self.camera_parameters or self.lidar_parameters):
-            raise ValueError('configure camera/lidar parameters in hardware launchers, not the mapping service')
-        if self.start_drivers and not self.lidar_ip:
-            raise ValueError('explicit hardware startup requires lidar_ip')
-        require_keys(self.topics or {}, ('points', 'imu', 'odom', 'scan', 'camera_prefix'), 'topics')
-        for name, value in (self.topics or {}).items():
-            absolute_name(value, name)
-        sources = dict(self.sources or {})
-        require_keys(sources, ('lidar', 'imu', 'wheel', 'scan', 'camera', 'camera_info'), 'mapping sources')
-        if ('camera' in sources) != ('camera_info' in sources):
-            raise ValueError('shared camera input requires camera and camera_info references')
-        for name, value in sources.items():
-            sources[name] = source_reference(value, kind='odom' if name == 'wheel' else name,
-                clocks=None if name in ('lidar', 'camera', 'camera_info') else ('ros:system',))
-            if name in ('lidar', 'camera', 'camera_info') and sources[name]['kind'] not in ('shared_device', 'shared_sensor'):
-                raise ValueError(name + ' reference requires a shared provider; native ROS sources use topics')
+        configured = dict(self.sources or {})
+        require_keys(configured, SOURCE_KINDS, 'mapping sources')
+        if ('camera' in configured) != ('camera_info' in configured):
+            raise ValueError('camera input requires camera and camera_info references')
+        sources = {name: source_reference(configured.get(name), kind=kind,
+            default_topic=DEFAULT_TOPICS[name], history=512 if name == 'imu' else 64 if name == 'wheel' else 8,
+            default_clock='device:seyond' if name == 'lidar' else 'ros:system',
+            clocks=None if name in ('lidar', 'camera', 'camera_info') else ('ros:system',))
+            for name, kind in SOURCE_KINDS.items()}
         if 'camera' in sources:
             if sources['camera']['clock'] != sources['camera_info']['clock']:
                 raise ValueError('camera and camera_info must use one source clock')
@@ -129,11 +95,8 @@ class MappingFactory:
                 raise ValueError('camera offset_s must be measured, not reception estimated')
             ClockAlignment(**camera_timing)
             timing['camera'] = camera_timing
-        if self.start_drivers and set(sources) & {'lidar', 'camera', 'camera_info'}:
-            raise ValueError('owned hardware startup conflicts with existing camera/lidar sources')
         object.__setattr__(self, 'sources', sources)
-        for name in ('camera_parameters', 'lidar_parameters', 'lio_parameters', 'rtabmap_parameters',
-                     'scan2d_parameters', 'fusion_parameters'):
+        for name in ('lio_parameters', 'rtabmap_parameters', 'scan2d_parameters', 'fusion_parameters'):
             GeneratedParameters(getattr(self, name) or {})
         if any(key.startswith(('lio.wheel.', 'lio.planar.')) for key in (self.lio_parameters or {})):
             raise ValueError('native wheel/planar experiments were removed; use fusion_parameters instead')
@@ -167,7 +130,7 @@ class MappingFactory:
     @classmethod
     def from_config(cls, path, overrides=None):
         return from_config(cls, path, section='mapping', overrides=overrides,
-                           path_fields=('database', 'directory', 'geometry_file'))
+                           path_fields=('database', 'directory'))
 
     @staticmethod
     def port_specs(*, history=3):
@@ -176,40 +139,28 @@ class MappingFactory:
                 for name in ('pose', 'odometry', 'map', 'rgb_map', 'status')}
 
     def prepare(self):
-        validate_resources(self._resources)
         return self
 
     def fingerprint(self):
-        validate_resources(self._resources)
         return fingerprint(self)
 
-    def build(self, *, input_source=None, ros=None, sources=None):
-        validate_resources(self._resources)
-        if input_source is not None and sources:
-            raise ValueError('choose input_source or individual injected sources')
-        if input_source is not None:
-            from rsim.core import Component
-            if not isinstance(input_source, Component) or not hasattr(input_source, 'ros'):
-                raise ValueError('input_source must be a Component with a RosContext')
-            if ros is not None and ros is not input_source.ros:
-                raise ValueError('mapping input and build must share one RosContext')
-            ros = input_source.ros
+    def build(self, *, ros=None, sources=None):
+        from rsim.core.signal import as_signal
         injected = dict(sources or {})
-        require_keys(injected, ('lidar', 'imu', 'wheel', 'scan', 'camera', 'camera_info'), 'injected mapping sources')
-        ros = shared_ros_context(ros, input_source, *injected.values())
-        if input_source is None:
-            for name, reference in self.sources.items():
-                if name not in injected:
-                    injected[name] = connect_source(reference, kind='odom' if name == 'wheel' else name, ros=ros)
+        require_keys(injected, SOURCE_KINDS, 'injected mapping sources')
         if ('camera' in injected) != ('camera_info' in injected):
             raise ValueError('injected camera requires both image and calibration Signals')
-        settings = {name: plain(getattr(self, name)) for name in ('connection', 'lidar_ip', 'mounts', 'database', 'name',
-            'timing', 'topics', 'camera_parameters', 'lidar_parameters', 'lio_parameters', 'rtabmap_parameters',
-            'cloud_filter', 'map_options', 'scan2d_parameters', 'fusion_parameters', 'start_drivers')}
-        for name in ('topics', 'camera_parameters', 'lidar_parameters', 'lio_parameters', 'rtabmap_parameters', 'cloud_filter'):
+        ros = shared_ros_context(ros, *injected.values())
+        signals = {name: as_signal(injected[name]) if name in injected else
+                   connect_source(reference, kind=SOURCE_KINDS[name], ros=ros)
+                   for name, reference in self.sources.items()}
+        settings = {name: plain(getattr(self, name)) for name in ('mounts', 'database', 'name',
+            'timing', 'lio_parameters', 'rtabmap_parameters', 'cloud_filter', 'map_options',
+            'scan2d_parameters', 'fusion_parameters')}
+        for name in ('lio_parameters', 'rtabmap_parameters', 'cloud_filter'):
             settings[name] = settings[name] or {}
         specs = self.port_specs(history=self.history)
-        result = mapping_graph(**settings, input_source=input_source, ros=ros, sources=injected,
+        result = mapping_graph(**settings, ros=ros, sources=signals,
                                ports=specs, directory=self.directory, database_policy=self.database_policy)
         validate_component_ports(result, specs)
         return result
@@ -229,19 +180,13 @@ def Mapper(*, transport=None, **settings):
     return MappingFactory(**settings).shared(transport=transport)
 
 
-def mapping_graph(*, connection, lidar_ip, mounts, database, name, timing, topics,
-                  camera_parameters, lidar_parameters, lio_parameters, rtabmap_parameters, cloud_filter,
-                  map_options=None, input_source=None, scan2d_parameters=None, fusion_parameters=None,
-                  start_drivers=False, ros=None, sources=None, ports=None, directory=None, database_policy='new'):
-    """Assemble the native backend with live inputs or an injected Component.
-
-    An injected source owns its RosContext, exposes prefix/diagnostics(), and
-    publishes the same aligned ROS input topics. It must use the backend's
-    wall-clock timestamp domain; no hardware drivers are created in this mode.
-    """
+def mapping_graph(*, mounts, database, name, timing, sources, ros,
+                  lio_parameters, rtabmap_parameters, cloud_filter,
+                  map_options=None, scan2d_parameters=None, fusion_parameters=None,
+                  ports=None, directory=None, database_policy='new'):
     from graphmap.pose import Pose
-    from rsim.adapters.ros1 import Ros1Bridge, SSHConfig
-    from rsim.adapters.ros2 import RosContext, Driver
+    from rsim.adapters.ros2 import Driver
+    from rsim.adapters.ros2.sensor import RosSensor
     from rsim.adapters.ros2.mapping_input import MappingInputs
     from rsim.adapters.ros2.mapping_output import MappingOutput
     from rsim.adapters.ros2.laser_mapping import LaserMappingIO
@@ -262,42 +207,21 @@ def mapping_graph(*, connection, lidar_ip, mounts, database, name, timing, topic
         raise ValueError('mapping mounts must be SE(3) poses with parent base_footprint')
     T_base_lidar, T_base_imu = geometry['body_lidar'], geometry['body_imu']
     T_imu_lidar = ~T_base_imu * T_base_lidar
-    camera_prefix = topics.get('camera_prefix', prefix + '/camera/d435' if start_drivers else '/rsim/d435')
-    if 'camera' in (sources or {}):
-        camera_prefix = prefix + '/inputs/camera'
-    defaults = ({'imu': '/imu_data', 'odom': '/odom_raw', 'scan': '/scan'} if connection else
-                {'imu': '/rsim/chassis/imu/data', 'odom': '/rsim/chassis/odom', 'scan': '/rsim/chassis/scan'})
-    topics = {'points': prefix+'/raw/points' if start_drivers else '/iv_points', **defaults, **topics}
-    topics.update(lidar_frame=T_base_lidar.ego_frame, imu_frame=T_base_imu.ego_frame)
     directory = Path(directory) if directory is not None else Path(database).parent
     from rsim.adapters.ros2.mapping_resources import MappingDatabase
     database_session = MappingDatabase(database, policy=database_policy)
-    if input_source is not None:
-        from rsim.core import Component
-        if (not isinstance(input_source, Component) or getattr(input_source, 'prefix', None) != prefix
-                or not isinstance(getattr(input_source, 'ros', None), RosContext)
-                or not callable(getattr(input_source, 'diagnostics', None))):
-            raise ValueError('injected mapping input must own a RosContext and match the topic prefix')
-        inputs = input_source
-        if ros is not None and ros is not inputs.ros:
-            raise ValueError('mapping input and backend must share one RosContext')
-    else:
-        ros = ros if ros is not None else RosContext(max_callbacks=8)
-        camera = Driver('realsense2_camera', 'realsense2_camera_node', {
-            'enable_depth': False, 'enable_color': True, 'align_depth.enable': False,
-            'enable_sync': False, 'publish_tf': True,
-            'depth_module.depth_profile': '640x480x15', 'rgb_camera.color_profile': '640x480x15',
-            **camera_parameters}, key='driver:d435:' + str(camera_parameters.get('serial_no', '')).lstrip('_'),
-            remappings={'__ns': prefix + '/camera', '__node': 'd435'}, log_path=directory/'camera.log') if start_drivers else None
-        lidar = Driver('seyond', 'seyond_node', {
-            'lidar_ip': lidar_ip, 'frame_topic': prefix + '/raw/points',
-            'frame_id': T_base_lidar.ego_frame, 'coordinate_mode': 3, **lidar_parameters},
-            key='driver:robin:' + lidar_ip, log_path=directory/'lidar.log') if start_drivers else None
-        bridge = Ros1Bridge(SSHConfig(**connection), log_path=directory/'chassis.log') if connection is not None else None
-        inputs = MappingInputs(ros, bridge,
-            prefix=prefix, lidar_driver=lidar, camera_driver=camera,
-            mounts=list(geometry.values()), topics=topics, timing=timing, cloud_filter=cloud_filter,
-            sources=sources, camera_prefix=camera_prefix)
+    # Only an unchanged local ROS source can bypass the native input adapter.
+    # Shared/replay/processed Signals must be forwarded at the LIO boundary.
+    imu_source = sources['imu'].producer
+    imu_topic = (imu_source.topic if isinstance(imu_source, RosSensor)
+                 and imu_source.kind == 'imu' and sources['imu'].clock == 'ros:system' else None)
+    inputs = MappingInputs(ros, prefix=prefix, sources=sources, mounts=list(geometry.values()),
+        lidar_frame=T_base_lidar.ego_frame, imu_frame=T_base_imu.ego_frame,
+        timing=timing, cloud_filter=cloud_filter, imu_topic=imu_topic)
+    lio_inputs = {'lio.ros.lidar_topic': prefix + '/lidar', 'lio.ros.imu_topic': inputs.imu_topic,
+                  'lio.ros.reliable_lidar': True}
+    if any(key in lio_parameters and lio_parameters[key] != value for key, value in lio_inputs.items()):
+        raise ValueError('Super-LIO input topics and QoS belong to the source graph')
     scan2d = None
     if scan2d_parameters is not None:
         from rsim.adapters.ros2.scan_odometry import ScanOdometry
@@ -306,14 +230,10 @@ def mapping_graph(*, connection, lidar_ip, mounts, database, name, timing, topic
         from .scan_odometry import ScanOdometryFactory
         scan2d = ScanOdometry(inputs.ros, prefix=prefix, mount=geometry['body_scan'], ports=ScanOdometryFactory.port_specs(),
                              directory=directory, parameters=scan2d_parameters,
-                             odom_frame=frames['odom'] if fusion_parameters is not None else None)
+                             odom_frame=frames['odom'] if fusion_parameters is not None else None,
+                             wheel=sources['wheel'], scan=sources['scan'])
     native_lio = {
-        'lio.ros.lidar_topic': prefix + '/lidar',
-        # Native ROS IMU is already in the system clock domain. Its integration
-        # must not depend on a Python decode/re-encode round trip competing with
-        # map assembly. Recorded/ROS1 ingress still needs the aligned relay.
-        'lio.ros.imu_topic': topics['imu'] if connection is None and input_source is None and not (sources or {}).get('imu') else prefix + '/imu',
-        'lio.ros.reliable_lidar': True,
+        **lio_inputs,
         # VELO16 selects the xyz/intensity/time wire layout; hardware remains Seyond.
         'lio.sensor.lidar_type': 3, 'lio.sensor.imu_type': 1,
         'lio.sensor.blind': .3, 'lio.sensor.maxrange': 50., 'lio.sensor.filter_rate': 1,
@@ -378,7 +298,7 @@ def mapping_graph(*, connection, lidar_ip, mounts, database, name, timing, topic
             'scan_cloud': prefix + '/keyframe/scan'},
         log_path=directory/'rtabmap.log')
     assumptions = {
-        'time_alignment': 'reception offsets include unknown transport latency',
+        'time_alignment': 'ROS chassis stamps unchanged; lidar/camera offsets explicit; reception estimates include latency',
         'mounts': mounts,
         'odometry_covariance': ('interpolated EKF covariance; not calibrated ground-truth uncertainty'
                                 if fusion_parameters is not None else 'configured weights, not Super-LIO covariance'),
@@ -401,14 +321,15 @@ def mapping_graph(*, connection, lidar_ip, mounts, database, name, timing, topic
         from .odometry import Odometry
         from rsim.components.synchronization import SampleHistory
         fusion = Odometry(ros=inputs.ros, scan=scan2d, prefix=prefix+'/fusion',
-            wheel_topic=prefix+'/wheel_odom', imu_topic=prefix+'/imu',
+            wheel=sources['wheel'], imu=sources['imu'],
             world_frame=frames['odom'], imu_mount=T_base_imu,
             directory=directory, parameters=fusion_parameters, pose_history=PoseHistory(capacity=4096),
             covariance_history=SampleHistory())
     ledger = MapLedger(resolution=options.pop('resolution', .05), frame_id=frames['map'])
     mapping = LaserMappingIO(ledger=ledger, pose_history=pose_history, keyframe_type=LaserKeyframe,
         camera_type=PinholeCamera, colorize=colorize_laser, T_base_imu=T_base_imu,
-        camera_prefix=camera_prefix, allocator=np.empty, fusion=fusion, rectify_rgb=rectify_rgb,
+        camera=sources['camera'], camera_info=sources['camera_info'],
+        camera_offset_ns=inputs.camera_offset_ns, allocator=np.empty, fusion=fusion, rectify_rgb=rectify_rgb,
         rate_policy=rate_policy, **options)
     result = MappingOutput(inputs, lio, rtabmap, frames=frames, T_base_imu=T_base_imu,
                          database=database, assumptions=assumptions, allocator=np.empty, mapping=mapping,

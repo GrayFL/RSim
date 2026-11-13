@@ -12,11 +12,13 @@ import time
 import uuid
 
 from rsim.core.component import Component, ComponentError
-from rsim.transport.descriptor import DescriptorTransport
+from rsim.transport.descriptor import DescriptorTransport, TransportConfig
 
 
 class RemoteError(ComponentError):
-    pass
+    def __init__(self, message, *, reason=None):
+        super().__init__(message)
+        self.reason = reason
 
 
 def topic_prefix(name):
@@ -27,7 +29,7 @@ def topic_prefix(name):
 
 class RPCServer(Component):
     def __init__(self, name, *dependencies, transport=None):
-        self.bus = DescriptorTransport(transport)
+        self.bus = DescriptorTransport(TransportConfig(**transport) if isinstance(transport, dict) else transport)
         super().__init__(self.bus, *dependencies)
         self.prefix = topic_prefix(name)
         self.pending = deque(maxlen=128)
@@ -45,9 +47,26 @@ class RPCServer(Component):
             self.prefix + "/state", durable=False, depth=8
         )
         self.subscription = self.bus.subscribe(
-            self.prefix + "/request", self.pending.append, durable=False, depth=128
+            self.prefix + "/request", self.enqueue, durable=False, depth=128
         )
         self.task("requests", self.dispatch, hz=500)
+
+    def enqueue(self, raw):
+        # Clock sampling must not wait behind a command's physical ACK. This
+        # lane only reports generation/time; it never admits or renews motion.
+        if len(raw) > 65536:
+            return
+        try:
+            request = json.loads(raw)
+            identifier = request.get('id')
+            if (request.get('op') == 'hello' and isinstance(identifier, str)
+                    and 1 <= len(identifier) <= 128):
+                self.publisher.publish(json.dumps(dict(id=identifier,
+                    result=dict(generation=self.generation, server_ns=time.monotonic_ns()))))
+                return
+        except (ValueError, TypeError, AttributeError):
+            return
+        self.pending.append(raw)
 
     async def dispatch(self):
         if not self.pending:
@@ -77,7 +96,7 @@ class RPCServer(Component):
                 result = await self.handle(request)
             response = {"id": identifier, "result": result}
         except (ValueError, TypeError, KeyError, ComponentError, TimeoutError) as error:
-            response = {"id": identifier, "error": str(error)}
+            response = {"id": identifier, "error": str(error), "reason": getattr(error, 'reason', None)}
         encoded = json.dumps(response, allow_nan=False)
         self.replies[identifier] = encoded
         while len(self.replies) > 512:
@@ -96,7 +115,7 @@ class RPCServer(Component):
 
 class RPCClient(Component):
     def __init__(self, name, *, transport=None):
-        self.bus = DescriptorTransport(transport)
+        self.bus = DescriptorTransport(TransportConfig(**transport) if isinstance(transport, dict) else transport)
         super().__init__(self.bus)
         self.prefix = topic_prefix(name)
         self.responses = deque(maxlen=128)
@@ -126,7 +145,7 @@ class RPCClient(Component):
                 future = self.pending.get(packet["id"])
                 if future is not None and not future.done():
                     if "error" in packet:
-                        future.set_exception(RemoteError(packet["error"]))
+                        future.set_exception(RemoteError(packet["error"], reason=packet.get('reason')))
                     else:
                         future.set_result(packet["result"])
             except (ValueError, KeyError, TypeError):

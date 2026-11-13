@@ -1,0 +1,26 @@
+# External IMU attached to this host; the chassis IMU has its own hardware window.
+schema_version: 1
+environment:
+  ROS_DOMAIN_ID: "0"
+commands:
+  main:
+    - python
+    - -m
+    - rsim.drivers
+    - imu
+    - --backend
+    - cyclonedds
+    - --domain
+    - "0"
+    - --port
+    - /dev/serial/by-id/your-external-imu
+    - --imu-mode
+    - ros2
+    - --baudrate
+    - "460800"
+    - --history
+    - "128"
+    - --frame-id
+    - hipnuc_imu
+    - --log-path
+    - "${RSIM_ROOT}/assets/bringup/imu/driver.log"

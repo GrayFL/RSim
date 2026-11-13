@@ -1,0 +1,23 @@
+schema_version: 1
+environment:
+  RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+  # FASTRTPS_DEFAULT_PROFILES_FILE: "${CONFIG_DIR}/../network/preview.fastdds.xml"
+commands:
+  main:
+    - python
+    - -m
+    - rsim.apps.pointcloud_preview
+    - --input
+    - /iv_points
+    - --output
+    - /rsim/preview/points
+    - --input-domain
+    - "0"
+    - --output-domain
+    - "43"
+    - --hz
+    - "3"
+    - --max-points
+    - "1200"
+    - --max-bytes
+    - "60000"

@@ -46,7 +46,8 @@ def rgb_points(points, *, allocator=np.empty):
 
 class MappingOutput(Component):
     def __init__(self, inputs, *drivers, frames, T_base_imu, database, assumptions, ports, allocator=np.empty, mapping=None):
-        super().__init__(inputs, *drivers)
+        super().__init__(inputs, *drivers,
+                         inputs=(mapping.camera, mapping.camera_info) if mapping is not None else ())
         for name, spec in ports.items():
             setattr(self, name, self.signal(name, history=spec.history_capacity, clock=spec.clock))
         self.correction_revision = {}
@@ -77,8 +78,9 @@ class MappingOutput(Component):
         self.subscriptions = [
             node.create_subscription(Odometry, self.prefix + '/lio/odom', lambda msg: self.odometry_queue.append(msg), 20),
             node.create_subscription(Odometry, self.prefix + '/lio/corrected_odom', self.corrected, 20),
-            node.create_subscription(TFMessage, '/tf', self.transforms, 100),
         ]
+        if self.mapping is None:
+            self.subscriptions.append(node.create_subscription(TFMessage, '/tf', self.transforms, 100))
         self.task('native-output', self.convert, hz=100)
         # Native TF follows IMU updates; shared snapshots have their own rate.
         # Avoid serializing diagnostics and descriptors at every IMU tick.

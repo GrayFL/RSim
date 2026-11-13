@@ -30,3 +30,17 @@ core 先预热指定秒数，再测指定秒数。连续导航先完整跑一轮
 Factory 层测量五种真实配方的解析、未启动图构造、shared 描述和 spawn 重建，另测生成参数文件生命周期及真实 Native 组合的 DDS 往返。最后一项明确以测试电机和估计器替代硬件；不代表 ROS2 EKF/ICP/SLAM 或硬件运行性能。
 
 原有 `tools/compare_pacing.py paired`、`extensions`、`memory` 继续保留。配对前先做 baseline 自比较；旧 interval error 是相邻观测源 stamp 的周期误差，不能冒充绝对 wake jitter。不同层应使用各自预算，保留每轮结果和离散程度。Python/asyncio/DDS 的这些测试不构成硬实时保证。
+
+
+## 已运行硬件的建图对照
+
+`tools/benchmark_mapping.py` 对现有传感器执行静止采样，不创建命令写端。`--stage graph` 运行完整原生建图图，`--stage ingress` 仅运行输入转换；后者不代表完整 SLAM 性能。相机、雷达与底盘驱动须独立启动。
+
+```bash
+python tools/benchmark_mapping.py --config configs/mapping/topics.yaml \
+  --output assets/mapping-benchmark/candidate-1 --warmup 15 --seconds 30
+```
+
+用 `--source-root` 指定保存的基线源码，配合该版本的配置文件；每轮使用新的输出目录。比较应保存改动前的实际工作区（包括未提交修复），按 AB/BA 顺序至少三对，保持输入、参数、线程数、预热和测量窗一致。运行时不要并行跑测试或剖析器。
+
+报告包含每个源的样本率、源时间间隔、从接收回调到观察器的 p50/p95/p99 延迟、输入丢帧、原生 ROS 端点、地图点数，以及进程树CPU和RSS。外部采样器每轮休眠20ms，实际采样周期还包含进程枚举开销，应由报告中的样本数和窗口长度核对。延迟包含观察器轮询，不是设备端到端延迟；CPU的100%代表一个核，RSS为同时刻进程总和，可重复计入共享页。CPU只统计预热后的窗口，不包含地图收尾。保留失败轮次、源码摘要、配置摘要和原始日志，分别说明完整链路通过与精度尚未验证的边界。

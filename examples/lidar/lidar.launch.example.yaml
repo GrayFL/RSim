@@ -1,0 +1,23 @@
+schema_version: 1
+environment:
+  ROS_DOMAIN_ID: "0"
+commands:
+  main:
+    - python
+    - -m
+    - rsim.drivers
+    - robin
+    - --backend
+    - cyclonedds
+    - --domain
+    - "0"
+    - --ip
+    - "<lidar-ip>"
+    - --history
+    - "8"
+    - --log-path
+    - "${RSIM_ROOT}/assets/bringup/lidar/driver.log"
+    # Match the mapping body_lidar mount; never relabel an incoming cloud.
+    - --ros-args
+    - -p
+    - frame_id:=lidar3d
