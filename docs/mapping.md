@@ -328,3 +328,24 @@ python -m examples.mapping.mapping configs/mapping/topics.yaml --connect --secon
 `lio_parameters['lio.diagnostics.state_csv']` 可记录逐扫描状态；默认关闭，路径须不存在。包含位置、速度、偏置、重力、四元数与18维状态方差。同步写入可能影响时序，主要用于离线诊断。轮速和平面位姿的实验性内嵌 ESKF 更新已从提供的补丁移除；旧 `lio.wheel.*` / `lio.planar.*` 配置会明确报错，应迁到独立融合参数。
 
 配置加载、v2 接口和数据库/参数文件的运行期所有权见[复杂 Factory 生命周期](complex-factories.md)。
+
+## Livox MID-360 系列
+
+在 ROS 2 工作区准备 Livox SDK2、`livox_ros_driver2`、本项目的 `ros2/rsim_livox`，以及带 Livox CustomMsg 支持的 Super-LIO。先安装驱动，再配置和构建 Super-LIO，以便 CMake 找到 Livox 消息。SDK 网络 JSON 需匹配实际型号、雷达地址和主机地址。
+
+```bash
+ros2 launch rsim_livox mid360.launch.py config:="$LIVOX_CONFIG" stamp_offset_s:="$LIVOX_TO_ROS_SECONDS"
+ros2 launch rsim_livox super_lio.launch.py
+```
+
+第一条命令接入原生 `/livox/lidar`（PointCloud2 模式）和 `/livox/imu`。默认复用当前 ROS 域内已发布点云的原生驱动，缺少发布者时启动驱动。第二条在另一终端运行上游 `Livox_mid360.py`，将其点云与 IMU 输入映射到下表的同一时间域。
+
+需要让 RSim 客户端通过 `load_rig(..., providers=False)` 读取雷达时，在第一条命令添加 `serve_rig:=true`。点云和 IMU 共享端口的历史容量分别为 16 和 64。
+
+| 适配器输出 | 用法 |
+| --- | --- |
+| `/rsim/livox/points` | 标准 PointCloud2，保留点、强度、标签和扫描线，`timestamp` 为 ROS 时间域下的绝对秒。可供 RViz、预览程序和 rig 的 `ros2_topic` 工厂读取。 |
+| `/rsim/livox/custom` | Super-LIO 原生 CustomMsg，`timebase` 和逐点 `offset_time` 的单位为纳秒。原始 PointCloud2 用双精度浮点数存储绝对纳秒，转换精度受该输入表示限制。 |
+| `/rsim/livox/imu` | 校正到相同时间域的 IMU，角速度为 rad/s，加速度为 m/s²。其坐标轴与雷达平行，独立安装原点在 `livox_imu`。 |
+
+将设备到 ROS 的时间偏移应用一次。硬件 PTP 与 ROS UTC 的转换取决于实际授时状态，可通过 `max_stamp_error_s` 对实机接收时刻做校验。在 RSim 的 mapping 配方中，将 `sources.lidar` 指向表中的标准点云、`clock` 设为 `ros:system`，将 `sources.imu` 指向同表的 IMU，`timing.lidar.offset_s` 设为零。另设 `livox_custom_topic: /rsim/livox/custom`，建图会直接订阅对应原生消息，并从安装的 `livox_360.yaml` 读取传感器、滤波和体素参数。机体坐标和相机光学外参由本机标定的 mounts 提供。

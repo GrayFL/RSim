@@ -13,7 +13,8 @@ def _factories(providers):
     else:
         from rsim import devices as module
     factories = {"d435": module.D435, "robinw": module.RobinW,
-                 "camera": module.Camera, "hipnuc": module.Hipnuc}
+                 "camera": module.Camera, "hipnuc": module.Hipnuc,
+                 "ros2_topic": module.ROS2Topic}
     if providers:
         return factories
     # Connection-only views need source identity/history, not driver settings.

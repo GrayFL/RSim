@@ -96,6 +96,8 @@ BlueSea 2D 雷达可通过 `rsim.drivers.BlueSea` 启动外部 ROS2 驱动，同
 
 `load_mapper()` 组装 Super-LIO 与 RTAB-Map：3D 雷达和底盘 IMU 构建激光几何，D435 RGB 投影上色，独立 EKF 可融合轮速、底盘陀螺和二维扫描里程计，RTAB-Map 通过视觉/激光配准及回环优化关键帧位姿。`await mapper.pose.get()` 读取 graphmap 位姿，`.rgb_map.get()` 读取彩色点云，`.map.get()` 提供带稳定来源编号的地图。`GraphMap` 将它转换为 InfoPoints / IndexDB，并在回环后重新关联体素和来源特征。接口、配置与同步边界见 [多传感器建图](docs/mapping.md)。
 
+Livox MID-360 系列可通过 ROS 2 同时提供标准点云、内置 IMU 和 Super-LIO 原生输入。接入方式与时间单位见 [Livox 建图配置](docs/mapping.md#livox-mid-360-系列)。
+
 ## 控制与仲裁
 
 内存仿真由 `pyrobo.rsim.drivers.MemoryChassisFactory` 提供，MuJoCo 仿真由 `mujocosim.rsim.drivers.MujocoChassisFactory` 提供。两者都可通过 `rsim.devices.ChassisPortsDevice` 的 `pose / state / velocity` 公共能力接入同一份 pyrobo 导航。工厂配置、完整端口和运行实现分别归所属项目，RSim 不包含物理引擎实现。

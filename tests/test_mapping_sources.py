@@ -189,3 +189,20 @@ def test_ros_topic_shared_ports_deliver_native_samples_and_release_owner(monkeyp
             while provider.directory.exists():
                 await asyncio.sleep(.02)
     asyncio.run(run())
+
+
+def test_livox_native_topic_requires_a_matching_system_time_source(tmp_path):
+    from rsim.drivers.mapping import MappingFactory
+    mounts = {f'body_{name}': dict(wrd_frame='base_footprint', ego_frame=name)
+              for name in ('imu', 'lidar', 'camera')}
+    settings = dict(database=str(tmp_path/'map.db'), mounts=mounts,
+                    livox_custom_topic='/sensors/custom',
+                    sources={'lidar': {'kind': 'ros_topic', 'topic': '/sensors/points', 'clock': 'ros:system'}})
+    with pytest.raises(ValueError, match='zero lidar offset'):
+        MappingFactory(**settings, timing={'lidar': {'offset_s': -37}})
+    recipe = MappingFactory(**settings, timing={'lidar': {'offset_s': 0}})
+    with pytest.raises(ValueError, match='injected lidar'):
+        recipe.build(sources={'lidar': Component().signal('points')})
+    with pytest.raises(ValueError, match='lidar_type 1'):
+        MappingFactory(**settings, timing={'lidar': {'offset_s': 0}},
+                       lio_parameters={'lio.sensor.lidar_type': 3})

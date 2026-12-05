@@ -49,11 +49,11 @@ TIMED_DTYPE = np.dtype([(name, '<f4') for name in ('x', 'y', 'z', 'intensity', '
 
 
 def timed_points(points, *, min_range=.3, max_range=50., stride=1):
-    """Seyond absolute seconds -> sorted PointCloud2 relative-seconds schema."""
+    """Absolute seconds -> sorted PointCloud2 relative-seconds schema."""
     points = points.reshape(-1)
     required = {'x', 'y', 'z', 'intensity', 'timestamp'}
     if not required <= set(points.dtype.names or ()):
-        raise ValueError("Seyond mapping requires xyz, intensity and per-point timestamp")
+        raise ValueError("mapping requires xyz, intensity and per-point timestamp")
     if stride < 1 or not 0 <= min_range < max_range:
         raise ValueError("invalid mapping cloud filter")
     ts = points['timestamp']
@@ -116,7 +116,7 @@ class MappingInputs(Component):
     hardware launchers, or intermediate wheel/scan/camera topics live here.
     """
     def __init__(self, ros, *, prefix, sources, mounts, lidar_frame, imu_frame,
-                 timing, cloud_filter, imu_topic=None):
+                 timing, cloud_filter, imu_topic=None, native_lidar=False):
         self.sources = {name: as_signal(value) for name, value in sources.items()}
         required = {'imu', 'wheel', 'scan', 'lidar', 'camera', 'camera_info'}
         if set(self.sources) != required:
@@ -132,6 +132,7 @@ class MappingInputs(Component):
         super().__init__(ros, inputs=tuple(self.sources.values()))
         self.ros, self.prefix, self.mounts = ros, prefix, mounts
         self.lidar_frame, self.imu_frame = lidar_frame, imu_frame
+        self.native_lidar = native_lidar
         self.relay_imu = imu_topic is None
         self.imu_topic = imu_topic or prefix + '/imu'
         self.cloud_filter = cloud_filter
@@ -149,7 +150,8 @@ class MappingInputs(Component):
         from rclpy.qos import qos_profile_sensor_data, QoSProfile
         from tf2_ros import StaticTransformBroadcaster
         node = self.ros.node
-        self.publishers['lidar'] = node.create_publisher(PointCloud2, self.prefix + '/lidar', QoSProfile(depth=4))
+        if not self.native_lidar:
+            self.publishers['lidar'] = node.create_publisher(PointCloud2, self.prefix + '/lidar', QoSProfile(depth=4))
         if self.relay_imu:
             self.imu_type = Imu
             self.publishers['imu'] = node.create_publisher(Imu, self.imu_topic, qos_profile_sensor_data)
@@ -157,7 +159,8 @@ class MappingInputs(Component):
         self.static_tf.sendTransform([pose_transform(pose) for pose in self.mounts])
         self.started = time.monotonic()
         self.task('native-inputs', self.update, hz=500)
-        self.task('lidar-time', self.lidar, hz=100)
+        if not self.native_lidar:
+            self.task('lidar-time', self.lidar, hz=100)
         self.task('input-health', self.health, hz=2)
 
     async def update(self):
@@ -188,6 +191,9 @@ class MappingInputs(Component):
                 if name == 'lidar':
                     if not isinstance(frame.data, PointCloud) or frame.data.frame_id != self.lidar_frame:
                         raise ValueError('mapping lidar source requires PointCloud in its configured mount frame')
+                    if self.native_lidar:
+                        self.lidar_clock.observe(frame.stamp_ns * 1e-9, frame.received_ns * 1e-9)
+                        continue
                     if len(self.pending) == self.pending.maxlen:
                         self.dropped += 1
                     self.pending.append(frame)

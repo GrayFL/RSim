@@ -6,7 +6,7 @@ from typing import ClassVar
 
 from rsim.devices.mapping import MappingSave, MappingClient
 from rsim.runtime.sharing import PortSpec, SharedProvider, validate_component_ports
-from .configuration import (connect_source, fingerprint, freeze_fields, from_config,
+from .configuration import (absolute_name, connect_source, fingerprint, freeze_fields, from_config,
                             mount_data, plain, positive, require_keys,
                             source_reference, shared_ros_context)
 
@@ -39,6 +39,7 @@ class MappingFactory:
     database_policy: str = 'new'
     directory: str | None = field(default=None, metadata={'fingerprint': False})
     schema_version: int = 1
+    livox_custom_topic: str | None = None
     FACTORY_VERSION: ClassVar[str] = 'mapping-factory-v3'
     INTERFACE_VERSION: ClassVar[str] = 'mapping-ports-v2'
 
@@ -95,6 +96,13 @@ class MappingFactory:
                 raise ValueError('camera offset_s must be measured, not reception estimated')
             ClockAlignment(**camera_timing)
             timing['camera'] = camera_timing
+        if self.livox_custom_topic is not None:
+            absolute_name(self.livox_custom_topic, 'livox_custom_topic')
+            if (sources['lidar']['kind'] != 'ros_topic' or sources['lidar']['clock'] != 'ros:system'
+                    or timing['lidar'].get('offset_s') != 0):
+                raise ValueError('native Livox input requires matching ROS-time cloud topics and zero lidar offset')
+            if (self.lio_parameters or {}).get('lio.sensor.lidar_type', 1) != 1:
+                raise ValueError('native Livox input requires lidar_type 1')
         object.__setattr__(self, 'sources', sources)
         for name in ('lio_parameters', 'rtabmap_parameters', 'scan2d_parameters', 'fusion_parameters'):
             GeneratedParameters(getattr(self, name) or {})
@@ -150,6 +158,8 @@ class MappingFactory:
         require_keys(injected, SOURCE_KINDS, 'injected mapping sources')
         if ('camera' in injected) != ('camera_info' in injected):
             raise ValueError('injected camera requires both image and calibration Signals')
+        if self.livox_custom_topic and 'lidar' in injected:
+            raise ValueError('native Livox topic cannot bypass an injected lidar source')
         ros = shared_ros_context(ros, *injected.values())
         signals = {name: as_signal(injected[name]) if name in injected else
                    connect_source(reference, kind=SOURCE_KINDS[name], ros=ros)
@@ -160,7 +170,7 @@ class MappingFactory:
         for name in ('lio_parameters', 'rtabmap_parameters', 'cloud_filter'):
             settings[name] = settings[name] or {}
         specs = self.port_specs(history=self.history)
-        result = mapping_graph(**settings, ros=ros, sources=signals,
+        result = mapping_graph(**settings, ros=ros, sources=signals, livox_custom_topic=self.livox_custom_topic,
                                ports=specs, directory=self.directory, database_policy=self.database_policy)
         validate_component_ports(result, specs)
         return result
@@ -183,7 +193,7 @@ def Mapper(*, transport=None, **settings):
 def mapping_graph(*, mounts, database, name, timing, sources, ros,
                   lio_parameters, rtabmap_parameters, cloud_filter,
                   map_options=None, scan2d_parameters=None, fusion_parameters=None,
-                  ports=None, directory=None, database_policy='new'):
+                  ports=None, directory=None, database_policy='new', livox_custom_topic=None):
     from graphmap.pose import Pose
     from rsim.adapters.ros2 import Driver
     from rsim.adapters.ros2.sensor import RosSensor
@@ -217,8 +227,8 @@ def mapping_graph(*, mounts, database, name, timing, sources, ros,
                  and imu_source.kind == 'imu' and sources['imu'].clock == 'ros:system' else None)
     inputs = MappingInputs(ros, prefix=prefix, sources=sources, mounts=list(geometry.values()),
         lidar_frame=T_base_lidar.ego_frame, imu_frame=T_base_imu.ego_frame,
-        timing=timing, cloud_filter=cloud_filter, imu_topic=imu_topic)
-    lio_inputs = {'lio.ros.lidar_topic': prefix + '/lidar', 'lio.ros.imu_topic': inputs.imu_topic,
+        timing=timing, cloud_filter=cloud_filter, imu_topic=imu_topic, native_lidar=bool(livox_custom_topic))
+    lio_inputs = {'lio.ros.lidar_topic': livox_custom_topic or prefix + '/lidar', 'lio.ros.imu_topic': inputs.imu_topic,
                   'lio.ros.reliable_lidar': True}
     if any(key in lio_parameters and lio_parameters[key] != value for key, value in lio_inputs.items()):
         raise ValueError('Super-LIO input topics and QoS belong to the source graph')
@@ -232,9 +242,17 @@ def mapping_graph(*, mounts, database, name, timing, sources, ros,
                              directory=directory, parameters=scan2d_parameters,
                              odom_frame=frames['odom'] if fusion_parameters is not None else None,
                              wheel=sources['wheel'], scan=sources['scan'])
+    preset = {}
+    if livox_custom_topic:
+        from ament_index_python.packages import get_package_share_directory
+        from .configuration import read_config
+        path = Path(get_package_share_directory('super_lio')) / 'config' / 'livox_360.yaml'
+        parameters = read_config(path)['/**']['ros__parameters']
+        preset = {key: value for key, value in parameters.items()
+                  if key.startswith(('lio.sensor.', 'lio.kf.', 'lio.hash_map.'))}
     native_lio = {
         **lio_inputs,
-        # VELO16 selects the xyz/intensity/time wire layout; hardware remains Seyond.
+        # VELO16 reads the normalized xyz/intensity/time layout. The Livox preset selects CustomMsg.
         'lio.sensor.lidar_type': 3, 'lio.sensor.imu_type': 1,
         'lio.sensor.blind': .3, 'lio.sensor.maxrange': 50., 'lio.sensor.filter_rate': 1,
         'lio.sensor.enable_downsample': True, 'lio.sensor.voxel_fliter_size': .15,
@@ -249,7 +267,7 @@ def mapping_graph(*, mounts, database, name, timing, sources, ros,
         'lio.output.robot': False, 'lio.output.map': False, 'lio.output.dense': False,
         'lio.output.cloud_pose': True,
         'lio.output.pub_step': 1, 'lio.eva.timer': False,
-        **lio_parameters,
+        **preset, **lio_parameters,
     }
     lio = Driver('super_lio', 'super_lio_node', native_lio, key='mapping:lio:' + name,
         remappings={'/lio/odom': prefix + '/lio/corrected_odom',
