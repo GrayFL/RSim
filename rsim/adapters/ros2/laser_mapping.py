@@ -27,13 +27,15 @@ class LaserMappingIO:
     def __init__(self, *, ledger, pose_history, keyframe_type, camera_type, colorize,
                  T_base_imu, camera, camera_info, camera_offset_ns=0, allocator=np.empty, max_rgb_dt_s=.06,
                  keyframe_hz=2., rate_policy=None, occlusion_cell=2, occlusion_tolerance_m=.05,
-                 fusion=None, max_wait_s=5., scan_capacity=128, image_capacity=300, rectify_rgb=False):
+                 fusion=None, max_wait_s=5., scan_capacity=128, image_capacity=300, rectify_rgb=False,
+                 T_base_lidar=None):
         if (max_rgb_dt_s <= 0 or not math.isfinite(keyframe_hz) or keyframe_hz <= 0
                 or max_wait_s <= 0 or min(scan_capacity, image_capacity) < 2):
             raise ValueError('mapping synchronization bounds must be positive')
         self.ledger, self.history = ledger, pose_history
         self.keyframe_type, self.camera_type, self.colorize = keyframe_type, camera_type, colorize
         self.T_base_imu, self.allocator = T_base_imu, allocator
+        self.T_base_lidar = T_base_lidar
         self.camera, self.camera_info = as_signal(camera), as_signal(camera_info)
         self.camera_offset_ns = camera_offset_ns
         self.camera_cursors = dict(camera=0, camera_info=0)
@@ -358,12 +360,18 @@ class LaserMappingIO:
     def publish_inputs(self, image, calibration, xyz, intensity, pose, covariance=None):
         from sensor_msgs.msg import PointCloud2, PointField
         from nav_msgs.msg import Odometry
+        # RTAB uses the scan frame's TF translation as the ray origin.
+        # The archived points and interpolated odometry are in the robot frame.
+        scan_frame = self.owner.frames['base']
+        if self.T_base_lidar is not None:
+            xyz = self.T_base_lidar.wrd_to_ego(xyz)
+            scan_frame = self.T_base_lidar.ego_frame
         data = np.empty(len(xyz), dtype=[(name, '<f4') for name in ('x', 'y', 'z', 'intensity')])
         for column, name in enumerate('xyz'):
             data[name] = xyz[:, column]
         data['intensity'] = intensity
         scan = PointCloud2()
-        scan.header.stamp, scan.header.frame_id = image.header.stamp, self.owner.frames['base']
+        scan.header.stamp, scan.header.frame_id = image.header.stamp, scan_frame
         scan.height, scan.width, scan.is_dense = 1, len(xyz), True
         scan.point_step, scan.row_step = data.dtype.itemsize, data.nbytes
         scan.fields = [PointField(name=name, offset=data.dtype.fields[name][1], datatype=PointField.FLOAT32, count=1)

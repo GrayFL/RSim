@@ -207,6 +207,30 @@ def test_manual_goal_checks_complete_footprint_against_optional_radius():
     asyncio.run(trial())
 
 
+def test_goal_requires_fresh_settled_poses_inside_tolerance():
+    async def trial():
+        session = planning_session(max_distance=None)
+        samples = [
+            (.91, .0, 1.), (.89, .0, 1.6),   # A brief crossing followed by jitter.
+            (.94, .04, 1.8), (.95, .0, 2.),  # Still moving, then stopped.
+            (.95, .0, 2.), (.96, .0, 2.5),
+        ]
+        seen = []
+        async def phase_data():
+            x, vx, stamp = samples[len(seen)]
+            seen.append(stamp)
+            data = snapshot()
+            data.update(pose=[x, 0., 0.], velocity=[vx, 0.])
+            data['source_times']['odom'] = stamp
+            return data
+        session.phase_data = phase_data
+        async with Runtime(session.mission):
+            result = await session.navigate([1., 0., 0.], timeout=3.)
+        assert result == [.96, 0., 0.] and len(seen) == len(samples)
+        assert session.mission.current['mode'] == 'stop'
+    asyncio.run(trial())
+
+
 @pytest.mark.parametrize('action', ['spin', 'navigate', 'plan_goal'])
 def test_stop_during_preparation_cannot_start_motion_later(action):
     async def trial():
@@ -289,14 +313,15 @@ def test_discontinuous_map_correction_latches_a_fault():
         async with Runtime(slam, hardware):
             for stamp in (100_000_000, 200_000_000):
                 await slam.pose.publish(pose2d(0, 0, 0, frame='odom', body='base_footprint'), stamp_ns=stamp, clock='ros:system')
-            for stamp, x in ((150_000_000, 0), (160_000_000, 1)):
+            for stamp, x in ((150_000_000, 0), (210_000_000, 1)):
                 await slam.map_pose.publish(pose2d(x, 0, 0, frame='map', body='base_footprint'), stamp_ns=stamp, clock='ros:system')
                 await slam.grid.publish(value, stamp_ns=stamp, clock='ros:system')
-                if x == 0:
-                    adapter.update_map()
-                else:
-                    with pytest.raises(ValueError, match='map_frame_jump'):
-                        adapter.update_map()
+                adapter.update_map()
+                assert adapter.correction_frame.stamp_ns == 150_000_000
+            await slam.pose.publish(pose2d(0, 0, 0, frame='odom', body='base_footprint'),
+                                    stamp_ns=220_000_000, clock='ros:system')
+            with pytest.raises(ValueError, match='map_frame_jump'):
+                adapter.update_map()
             with pytest.raises(ValueError, match='map_frame_jump'):
                 adapter.update_map()
     asyncio.run(trial())

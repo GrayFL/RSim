@@ -73,12 +73,16 @@ class NavigationObservations(Component):
         if self.map_fault:
             raise ValueError(self.map_fault)
         frame = self.sources.grid.frames[-1]
-        global_frame = self.sources.map_pose.frames[-1]
+        poses = self.sources.pose.frames
+        global_frame = next((f for f in reversed(self.sources.map_pose.frames)
+                             if poses[0].stamp_ns <= f.stamp_ns <= poses[-1].stamp_ns), None)
+        if global_frame is None:
+            raise LookupError('waiting_for_global_pose_odometry_pair')
         pose = global_frame.data
         if (pose.wrd_frame != self.recipe.map_frame or pose.ego_frame != self.recipe.body_frame
                 or frame.data['frame_id'] != self.recipe.map_frame):
             raise ValueError('map/global pose frame differs from configured frames')
-        local = interpolate(self.sources.pose.frames, [global_frame.stamp_ns])[0]
+        local = interpolate(poses, [global_frame.stamp_ns])[0]
         angle = yaw(pose)-local[2]
         c, s = np.cos(angle), np.sin(angle)
         offset = pose.position[:2]-np.array([[c, -s], [s, c]]) @ local[:2]
@@ -104,6 +108,7 @@ class NavigationObservations(Component):
             self.blocked, self.occupied = grid.boundary(), grid.boundary(unknown=False)
         self.grid, self.correction = grid, correction
         self.grid_sequence, self.grid_frame = frame.sequence, frame
+        self.correction_frame = global_frame
 
     async def sample(self):
         now = time.monotonic()
@@ -160,7 +165,7 @@ class NavigationObservations(Component):
                 occupied_points=np.vstack((self.occupied, points)), bounds=self.grid.bounds(),
                 cell_radius=self.grid.cell_radius,
                 source_times=dict(odom=stamp, scan=self.stamp(scan), state=self.stamp(state),
-                    pose=self.stamp(self.sources.map_pose.frames[-1]), map=self.stamp(self.grid_frame)))
+                    pose=self.stamp(self.correction_frame), map=self.stamp(self.grid_frame)))
             reason = healthy(data, self.recipe, now)
             if reason:
                 data.update(ready=False, reason=reason)

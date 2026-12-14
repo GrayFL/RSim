@@ -17,6 +17,7 @@ navigation2d:
   rviz:
     enabled: false
     goal_topic: /goal_pose
+    # point_topic: /clicked_point  # Enable RViz Publish Point with the same goal_action.
     command_topic: /rsim/navigation2d/command  # std_msgs/String containing a JSON command
     path_topic: /rsim/navigation2d/path
     trajectory_topic: /rsim/navigation2d/trajectory

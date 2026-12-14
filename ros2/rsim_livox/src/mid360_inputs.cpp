@@ -4,8 +4,13 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 #include "rclcpp/rclcpp.hpp"
+#include "geometry_msgs/msg/transform_stamped.hpp"
+#include "tf2/LinearMath/Transform.hpp"
+#include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
+#include "tf2_ros/static_transform_broadcaster.hpp"
 #include "sensor_msgs/msg/imu.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "livox_ros_driver2/msg/custom_msg.hpp"
@@ -37,7 +42,24 @@ class Mid360Inputs : public rclcpp::Node {
     max_age_ = declare_parameter<double>("max_stamp_error_s", 0.);
     imu_frame_ = declare_parameter<std::string>("imu_frame", "livox_imu");
     const auto input = rclcpp::SensorDataQoS().keep_last(64);
-    points_ = create_publisher<Cloud>("points", 5);
+    sensor_points_ = create_publisher<Cloud>("points_sensor", 5);
+    base_frame_ = declare_parameter<std::string>("base_frame", "base_footprint");
+    lidar_frame_ = declare_parameter<std::string>("lidar_frame", "livox_frame");
+    std::vector<geometry_msgs::msg::TransformStamped> mounts;
+    const auto lidar_mount = declare_parameter<std::vector<double>>("lidar_mount", std::vector<double>{});
+    const auto imu_mount = declare_parameter<std::vector<double>>("imu_mount", std::vector<double>{});
+    if (!lidar_mount.empty()) {
+      base_from_lidar_ = mount_transform(lidar_mount, lidar_frame_, mounts);
+      base_points_ = create_publisher<Cloud>("points", 5);
+    }
+    if (!imu_mount.empty()) {
+      if (imu_frame_ == lidar_frame_) throw std::invalid_argument("IMU and lidar need distinct frames");
+      mount_transform(imu_mount, imu_frame_, mounts);
+    }
+    if (!mounts.empty()) {
+      static_tf_ = std::make_unique<tf2_ros::StaticTransformBroadcaster>(this);
+      static_tf_->sendTransform(mounts);
+    }
     custom_ = create_publisher<Custom>("custom", 5);
     imu_ = create_publisher<Imu>("imu", 64);
     pcl_sub_ = create_subscription<Cloud>("raw_points", input, [this](Cloud::UniquePtr msg) {
@@ -61,6 +83,24 @@ class Mid360Inputs : public rclcpp::Node {
   }
 
  private:
+  tf2::Transform mount_transform(const std::vector<double> & pose, const std::string & child,
+                                 std::vector<geometry_msgs::msg::TransformStamped> & mounts) {
+    if (base_frame_.empty() || child.empty() || child == base_frame_ || pose.size() != 6 ||
+        !std::all_of(pose.begin(), pose.end(), [](double v) { return std::isfinite(v); }))
+      throw std::invalid_argument("mount needs distinct frames and finite xyz (m), roll/pitch/yaw (degrees)");
+    const double rad = std::acos(-1.) / 180.;
+    tf2::Quaternion rotation;
+    rotation.setRPY(pose[3] * rad, pose[4] * rad, pose[5] * rad);
+    tf2::Transform transform(rotation, tf2::Vector3(pose[0], pose[1], pose[2]));
+    geometry_msgs::msg::TransformStamped msg;
+    msg.header.stamp = now();
+    msg.header.frame_id = base_frame_;
+    msg.child_frame_id = child;
+    msg.transform = tf2::toMsg(transform);
+    mounts.push_back(msg);
+    return transform;
+  }
+
   bool valid_stamp(int64_t stamp) {
     if (stamp >= 0 && (max_age_ <= 0. ||
         std::abs((now().nanoseconds() - stamp) * 1e-9) <= max_age_)) return true;
@@ -72,6 +112,8 @@ class Mid360Inputs : public rclcpp::Node {
   void convert(Cloud & cloud) {
     const int64_t raw_start = rclcpp::Time(cloud.header.stamp).nanoseconds();
     if (!valid_stamp(raw_start + shift_)) return;
+    if (base_points_ && cloud.header.frame_id != lidar_frame_)
+      throw std::runtime_error("native Livox frame differs from calibrated lidar frame");
     if (cloud.is_bigendian || cloud.height != 1 || !cloud.width ||
         uint64_t(cloud.width) * cloud.point_step > cloud.row_step ||
         cloud.row_step > cloud.data.size()) throw std::runtime_error("invalid native Livox cloud layout");
@@ -108,13 +150,36 @@ class Mid360Inputs : public rclcpp::Node {
       std::memcpy(p + time, &seconds, sizeof(seconds));
     }
     custom_->publish(native);
-    points_->publish(cloud);
+    sensor_points_->publish(cloud);
+    if (!base_points_ || base_points_->get_subscription_count() == 0) return;
+    cloud.header.frame_id = base_frame_;
+    for (size_t i = 0; i < native.points.size(); ++i) {
+      const auto & point = native.points[i];
+      tf2::Vector3 xyz(point.x, point.y, point.z);
+      if ((!point.x && !point.y && !point.z) ||
+          !std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z)) {
+        // A Livox no-return at (0,0,0) must not become an obstacle at the mount.
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        xyz.setValue(nan, nan, nan);
+        cloud.is_dense = false;
+      } else {
+        xyz = base_from_lidar_ * xyz;
+      }
+      const float coords[]{float(xyz.x()), float(xyz.y()), float(xyz.z())};
+      auto * p = cloud.data.data() + i * cloud.point_step;
+      std::memcpy(p + x, coords, sizeof(float));
+      std::memcpy(p + y, coords + 1, sizeof(float));
+      std::memcpy(p + z, coords + 2, sizeof(float));
+    }
+    base_points_->publish(cloud);
   }
 
   int64_t shift_;
   double max_age_;
-  std::string imu_frame_;
-  rclcpp::Publisher<Cloud>::SharedPtr points_;
+  std::string imu_frame_, base_frame_, lidar_frame_;
+  tf2::Transform base_from_lidar_;
+  std::unique_ptr<tf2_ros::StaticTransformBroadcaster> static_tf_;
+  rclcpp::Publisher<Cloud>::SharedPtr sensor_points_, base_points_;
   rclcpp::Publisher<Custom>::SharedPtr custom_;
   rclcpp::Publisher<Imu>::SharedPtr imu_;
   rclcpp::Subscription<Cloud>::SharedPtr pcl_sub_;

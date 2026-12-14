@@ -98,7 +98,7 @@ class Recipe:
         topic_prefix(self.actuator.get('name', 'chassis'))
         require_keys(self.command_service, ('name', 'transport'), 'command_service')
         topic_prefix(self.command_service.get('name', 'navigation2d'))
-        require_keys(self.rviz, ('enabled', 'goal_topic', 'command_topic', 'path_topic',
+        require_keys(self.rviz, ('enabled', 'goal_topic', 'point_topic', 'command_topic', 'path_topic',
             'trajectory_topic', 'status_topic', 'goal_action'), 'rviz')
         if type(self.rviz.get('enabled', False)) is not bool or self.rviz.get('goal_action', 'preview') not in ('preview', 'start'):
             raise ValueError('rviz.enabled must be boolean; goal_action must be preview or start')

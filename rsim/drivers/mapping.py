@@ -7,7 +7,7 @@ from typing import ClassVar
 from rsim.devices.mapping import MappingSave, MappingClient
 from rsim.runtime.sharing import PortSpec, SharedProvider, validate_component_ports
 from .configuration import (absolute_name, connect_source, fingerprint, freeze_fields, from_config,
-                            mount_data, plain, positive, require_keys,
+                            mount_data, plain, positive, read_config, require_keys,
                             source_reference, shared_ros_context)
 
 
@@ -40,6 +40,8 @@ class MappingFactory:
     directory: str | None = field(default=None, metadata={'fingerprint': False})
     schema_version: int = 1
     livox_custom_topic: str | None = None
+    external_mounts_file: str | None = field(default=None, metadata={'fingerprint': False})
+    _external_mounts: object = field(init=False, repr=False, default_factory=dict)
     FACTORY_VERSION: ClassVar[str] = 'mapping-factory-v3'
     INTERFACE_VERSION: ClassVar[str] = 'mapping-ports-v2'
 
@@ -69,11 +71,22 @@ class MappingFactory:
         ClockAlignment(**timing['lidar'])
         object.__setattr__(self, 'timing', timing)
         mounts = dict(self.mounts or {})
+        external = {}
+        if self.external_mounts_file:
+            external = read_config(self.external_mounts_file)['sensor_params']
+            for name, mount in external.items():
+                if (set(mount) != {'wrd_frame', 'ego_frame', 'position', 'rotation'} or
+                        len(mount['position']) != 3 or len(mount['rotation']) != 3):
+                    raise ValueError(f'{name} needs labelled xyz metres and xyz Euler degrees')
+            if mounts.keys() & external.keys():
+                raise ValueError('a mount cannot have both a mapping and an external TF publisher')
         required = {'body_lidar', 'body_imu', 'body_camera'} | ({'body_scan'} if self.scan2d_parameters is not None else set())
-        if set(mounts) != required:
+        if (mounts.keys() | external.keys()) != required:
             raise ValueError(f'mapping needs mounts: {sorted(required)}')
         mounts = {name: mount_data(value, name=name, base='base_footprint') for name, value in mounts.items()}
         object.__setattr__(self, 'mounts', mounts)
+        object.__setattr__(self, '_external_mounts', {
+            name: mount_data(value, name=name, base='base_footprint') for name, value in external.items()})
         if self.fusion_parameters is not None and self.scan2d_parameters is None:
             raise ValueError('mapping fusion requires scan2d_parameters and body_scan')
         configured = dict(self.sources or {})
@@ -138,7 +151,7 @@ class MappingFactory:
     @classmethod
     def from_config(cls, path, overrides=None):
         return from_config(cls, path, section='mapping', overrides=overrides,
-                           path_fields=('database', 'directory'))
+                           path_fields=('database', 'directory', 'external_mounts_file'))
 
     @staticmethod
     def port_specs(*, history=3):
@@ -171,6 +184,7 @@ class MappingFactory:
             settings[name] = settings[name] or {}
         specs = self.port_specs(history=self.history)
         result = mapping_graph(**settings, ros=ros, sources=signals, livox_custom_topic=self.livox_custom_topic,
+                               external_mounts=plain(self._external_mounts),
                                ports=specs, directory=self.directory, database_policy=self.database_policy)
         validate_component_ports(result, specs)
         return result
@@ -193,7 +207,7 @@ def Mapper(*, transport=None, **settings):
 def mapping_graph(*, mounts, database, name, timing, sources, ros,
                   lio_parameters, rtabmap_parameters, cloud_filter,
                   map_options=None, scan2d_parameters=None, fusion_parameters=None,
-                  ports=None, directory=None, database_policy='new', livox_custom_topic=None):
+                  ports=None, directory=None, database_policy='new', livox_custom_topic=None, external_mounts=None):
     from graphmap.pose import Pose
     from rsim.adapters.ros2 import Driver
     from rsim.adapters.ros2.sensor import RosSensor
@@ -212,7 +226,8 @@ def mapping_graph(*, mounts, database, name, timing, sources, ros,
         raise ValueError('mapping fusion requires scan2d_parameters and body_scan')
     if any(key.startswith(('lio.wheel.', 'lio.planar.')) for key in lio_parameters):
         raise ValueError('native wheel/planar experiments were removed; use fusion_parameters instead')
-    geometry = {key: Pose(**value) for key, value in mounts.items()}
+    all_mounts = {**mounts, **(external_mounts or {})}
+    geometry = {key: Pose(**value) for key, value in all_mounts.items()}
     if any(pose.wrd_frame != frames['base'] or pose.scale != 1 for pose in geometry.values()):
         raise ValueError('mapping mounts must be SE(3) poses with parent base_footprint')
     T_base_lidar, T_base_imu = geometry['body_lidar'], geometry['body_imu']
@@ -225,7 +240,7 @@ def mapping_graph(*, mounts, database, name, timing, sources, ros,
     imu_source = sources['imu'].producer
     imu_topic = (imu_source.topic if isinstance(imu_source, RosSensor)
                  and imu_source.kind == 'imu' and sources['imu'].clock == 'ros:system' else None)
-    inputs = MappingInputs(ros, prefix=prefix, sources=sources, mounts=list(geometry.values()),
+    inputs = MappingInputs(ros, prefix=prefix, sources=sources, mounts=[geometry[key] for key in mounts],
         lidar_frame=T_base_lidar.ego_frame, imu_frame=T_base_imu.ego_frame,
         timing=timing, cloud_filter=cloud_filter, imu_topic=imu_topic, native_lidar=bool(livox_custom_topic))
     lio_inputs = {'lio.ros.lidar_topic': livox_custom_topic or prefix + '/lidar', 'lio.ros.imu_topic': inputs.imu_topic,
@@ -317,7 +332,7 @@ def mapping_graph(*, mounts, database, name, timing, sources, ros,
         log_path=directory/'rtabmap.log')
     assumptions = {
         'time_alignment': 'ROS chassis stamps unchanged; lidar/camera offsets explicit; reception estimates include latency',
-        'mounts': mounts,
+        'mounts': all_mounts,
         'odometry_covariance': ('interpolated EKF covariance; not calibrated ground-truth uncertainty'
                                 if fusion_parameters is not None else 'configured weights, not Super-LIO covariance'),
         'external_imu': 'unused: mounting transform unknown',
@@ -345,7 +360,7 @@ def mapping_graph(*, mounts, database, name, timing, sources, ros,
             covariance_history=SampleHistory())
     ledger = MapLedger(resolution=options.pop('resolution', .05), frame_id=frames['map'])
     mapping = LaserMappingIO(ledger=ledger, pose_history=pose_history, keyframe_type=LaserKeyframe,
-        camera_type=PinholeCamera, colorize=colorize_laser, T_base_imu=T_base_imu,
+        camera_type=PinholeCamera, colorize=colorize_laser, T_base_imu=T_base_imu, T_base_lidar=T_base_lidar,
         camera=sources['camera'], camera_info=sources['camera_info'],
         camera_offset_ns=inputs.camera_offset_ns, allocator=np.empty, fusion=fusion, rectify_rgb=rectify_rgb,
         rate_policy=rate_policy, **options)

@@ -167,7 +167,7 @@ class Session:
         end, since = time.monotonic()+timeout, None
         while time.monotonic() < end:
             data = await self.phase_data()
-            if np.all(np.abs(data['velocity']) < [.012, .025]):
+            if self.at_rest(data):
                 since = since or time.monotonic()
                 if time.monotonic()-since > .5:
                     return data
@@ -175,6 +175,10 @@ class Session:
                 since = None
             await asyncio.sleep(.05)
         raise TimeoutError('robot did not settle')
+
+    @staticmethod
+    def at_rest(data):
+        return np.all(np.abs(data['velocity']) < [.012, .025])
 
     def begin_phase(self, *, motion=True):
         if not self.running or self._phase:
@@ -331,19 +335,23 @@ class Session:
             await self.mission.set('navigate', home=self.home, goal=goal, timeout=duration)
             epoch, end = self.mission.current['epoch'], self.mission.current['expires']
             self.event('navigation_started', goal=goal, timeout_s=duration)
+            settled_since = None
             while time.monotonic() < end:
                 if self.mission.current['epoch'] != epoch:
                     raise asyncio.CancelledError('phase stopped')
                 data = await self.phase_data()
                 error = np.asarray(data['pose'])-goal
-                if np.linalg.norm(error[:2]) <= self.recipe.goal_tolerance and abs(wrap(error[2])) <= self.recipe.yaw_tolerance:
-                    await self.stop()
-                    data = await self.settled()
-                    error = np.asarray(data['pose'])-goal
-                    if np.linalg.norm(error[:2]) > self.recipe.goal_tolerance or abs(wrap(error[2])) > self.recipe.yaw_tolerance:
-                        raise RuntimeError('settled pose is outside the goal tolerance')
-                    self.event('navigation_finished', goal=goal, pose=list(data['pose']))
-                    return data['pose']
+                if (np.linalg.norm(error[:2]) <= self.recipe.goal_tolerance
+                        and abs(wrap(error[2])) <= self.recipe.yaw_tolerance and self.at_rest(data)):
+                    stamp = data['source_times']['odom']
+                    if settled_since is None:
+                        settled_since = stamp
+                    elif stamp - settled_since >= .5:
+                        self.check_epoch(epoch)
+                        self.event('navigation_finished', goal=goal, pose=list(data['pose']))
+                        return data['pose']
+                else:
+                    settled_since = None
                 await asyncio.sleep(.1)
             raise TimeoutError('navigation did not reach the goal; inspect execution and planner logs')
         except BaseException as exc:

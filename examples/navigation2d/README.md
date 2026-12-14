@@ -65,6 +65,8 @@ async with Runtime(nav):
 
 可选 [rviz.py](rviz.py) 订阅 PoseStamped 目标和 std_msgs/String JSON 命令，调用同一个 NavigationDevice。目标默认只预览，`rviz.goal_action: start` 才会选点后开始导航。错误坐标系和非法姿态会返回错误。桥输出 nav_msgs/Path 的规划路线、实际轨迹，以及 JSON 状态；话题均可配置。它不启动 RViz。RViz 的 Fixed Frame 应与 `map_frame` 相同，TF 话题与服务配置相同。
 
+要使用 **Publish Point**，在 `rviz` 中设置 `point_topic: /clicked_point`。在 RViz 能拾取的位置单击，例如点云中的地面点。导航使用该点在地图坐标系中的 XY，终点朝向取当前位置指向目标的方向。**2D Goal Pose** 通过拖拽指定终点朝向。两种工具都使用 `goal_action`、坐标系校验和整车净空检查。在 `/rsim/navigation2d/status` 中查看 `rviz_response` 的接收回执和 `jobs` 的执行结果。
+
 底盘默认用 CommandMux 仲裁：`chassis` 手动通道优先，`chassis_navigation` 为导航通道。也可用 `Chassis('chassis', channel='navigation')` 连接导航通道。手动命令有效时优先执行，导航执行器丢弃被抢占阶段的预测状态；手动释放及其有界零速命令过期后，仍有效的导航任务按当前观测继续。无有效输入时调用底层执行器的 fallback，不持续刷新空闲零速租约。
 
 导航速度回执中的 `stage: queued` 表示通道已接收，实际是否选中见底盘状态的 `selected`；手动通道等待执行回执。各级保留原截止时间，导航客户端过期时由最终执行器的看门狗停车；显式停止和退出仍发送释放。导航使用 pyrobo `LeaseExecutor(bound_to_proposal=True)` 的 `last_deadline`，使执行历史与选中提案的截止时间一致。

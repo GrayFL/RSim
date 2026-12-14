@@ -137,6 +137,26 @@ def test_mapping_rejects_a_mislabeled_cloud_without_rewriting_its_frame(tmp_path
     asyncio.run(run())
 
 
+def test_external_lidar_mount_is_used_for_mapping_with_one_tf_owner(tmp_path):
+    import yaml
+    from rsim.drivers.mapping import MappingFactory
+    external = {'wrd_frame': 'base_footprint', 'ego_frame': 'laser',
+                'position': [.25, .1, .9], 'rotation': [180., 0., 90.]}
+    (tmp_path/'mounts.yaml').write_text(yaml.safe_dump({'sensor_params': {'body_lidar': external}}))
+    mapping = dict(database='map.db', timing={'lidar': {'offset_s': 0}},
+                   mounts={f'body_{name}': dict(wrd_frame='base_footprint', ego_frame=name)
+                           for name in ('imu', 'camera')},
+                   external_mounts_file='mounts.yaml')
+    path = tmp_path/'mapping.yaml'
+    path.write_text(yaml.safe_dump({'mapping': mapping}))
+    graph = MappingFactory.from_config(path).build()
+    assert graph.ingress.lidar_frame == 'laser'
+    assert {pose.ego_frame for pose in graph.ingress.mounts} == {'imu', 'camera'}
+    assert graph.mapping.T_base_lidar.apply([1., 0., 0.]) == pytest.approx([.25, 1.1, .9])
+    with pytest.raises(ValueError, match='both a mapping and an external'):
+        MappingFactory.from_config(path, overrides={'mounts': {'body_lidar': external}})
+
+
 def test_ros_topic_shared_ports_deliver_native_samples_and_release_owner(monkeypatch):
     """Real ROS/DDS transport, using a synthetic IMU in an isolated domain."""
     import time
@@ -206,3 +226,32 @@ def test_livox_native_topic_requires_a_matching_system_time_source(tmp_path):
     with pytest.raises(ValueError, match='lidar_type 1'):
         MappingFactory(**settings, timing={'lidar': {'offset_s': 0}},
                        lio_parameters={'lio.sensor.lidar_type': 3})
+
+
+def test_keyframe_scan_preserves_lidar_viewpoint_and_body_geometry():
+    pytest.importorskip('sensor_msgs.msg')
+    from graphmap.pose import Pose
+    from sensor_msgs.msg import CameraInfo, Image as RosImage
+    from rsim.adapters.ros2.conversions import pointcloud_array
+    from rsim.adapters.ros2.laser_mapping import LaserMappingIO
+
+    mount = Pose(translation=[0.1, -0.03, 0.8], rotation=[179., 2., -8.],
+                 degrees=True, wrd_frame='base', ego_frame='lidar')
+    pose = Pose(wrd_frame='odom', ego_frame='base')
+    source = Component()
+    io = LaserMappingIO(ledger=None, pose_history=None, keyframe_type=None, camera_type=None,
+        colorize=None, T_base_imu=None, T_base_lidar=mount,
+        camera=source.signal('camera'), camera_info=source.signal('camera_info'))
+    io.owner = SimpleNamespace(frames={'base': 'base'}, broadcaster=SimpleNamespace(sendTransform=lambda tf: None))
+    messages = {k: [] for k in ('scan', 'odom', 'info', 'rgb')}
+    io.publishers = {k: SimpleNamespace(publish=v.append) for k, v in messages.items()}
+    raw = np.array([[0., 0., 0.], [2.1, -0.3, 0.7]])
+    image = RosImage()
+    image.header.stamp.sec = 42
+    io.publish_inputs(image, CameraInfo(), mount.apply(raw), np.array([7., 11.]), pose)
+    scan, = messages['scan']
+    assert scan.header.frame_id == 'lidar' and scan.header.stamp == image.header.stamp
+    points = pointcloud_array(scan).points.reshape(-1)
+    np.testing.assert_allclose(np.column_stack([points[k] for k in 'xyz']), raw, atol=1e-6)
+    np.testing.assert_array_equal(points['intensity'], [7., 11.])
+    assert messages['odom'][0].child_frame_id == 'base'

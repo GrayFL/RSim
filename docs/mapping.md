@@ -267,6 +267,7 @@ hz = min_hz + (keyframe_hz - min_hz) * u
 - Super-LIO 外参为 `T_imu_lidar = inverse(T_base_imu) * T_base_lidar`。其原生输出描述 IMU，适配器转换为 LIO 局部 `T_lio_base`，用于扫描到 RGB 时刻的短时补偿。启用融合后，RTAB 的 `T_odom_base` 与公开局部位姿来自独立 EKF；两条轨迹不可混用。默认 frame 为 `mapping_map / mapping_odom / base_footprint`。全局 pose 可以因回环修正而跳变，建图位姿不是实时控制反馈；控制仍需独立的新鲜反馈及命令有效期。
 - 选择扫描末端前后最近的 RGB，要求时间差不超过 `max_rgb_dt_s`。用带双边时间包围的位姿插值（旋转 Slerp），将扫描补偿到 RGB 时刻的 base；缺少可用姿态时不静默外推。扫描、RGB、CameraInfo 与插值后的 RTAB-Map 里程计采用同一原始 RGB 时间戳，以精确同步输入。等待使用接收后的 `max_wait_s`（默认5秒），不会因样本本身已滞后而立即丢弃；超过插值样本间隙上限仍拒绝。
 - 向 RTAB 提交的 RGB、CameraInfo、点云和里程计均显式使用可靠 QoS，不依赖中间件的系统默认值。精确同步要求四条消息齐全，单条缺失会使整个关键帧无法进入后端。可靠传输仍不能代替队列容量和处理吞吐监测。
+- `keyframe/scan` 使用 `body_lidar.ego_frame`，通过静态 TF 将去畸变点还原到同一时刻的机体坐标。RTAB 的占据栅格射线因此从雷达安装位置出发。关键帧档案的 XYZ 继续使用机体坐标。
 - 投影使用 `T_base_optical`、CameraInfo 的 K/D 和 raw RGB；支持 plumb_bob、rational_polynomial、equidistant 畸变。按小图像格的最近激光深度剔除遮挡点，不读取相机深度。该测试不能推断未被激光采样的遮挡物，运动物体也不满足刚体补偿假设。
 - TF 随所选局部里程计更新，对外共享快照按 20 Hz 控速。地图只在原生地图变化时发布新的 Signal 样本；静止时 `rgb_map_age_s` 增长并不表示数据链路失效。输入或校正时间戳停止前进会触发故障。采样延迟单独报告，不能与进程失活混为一谈，也不能据此给控制器续期。
 - 建图进程的 ROS 轮询每次最多处理 8 个回调，并在回调之间检查 2 ms 时间预算，避免多话题积压，同时给其他协程让出执行机会。预算不能中断单个阻塞回调；较重的处理仍应在线程或独立进程执行。
@@ -334,18 +335,32 @@ python -m examples.mapping.mapping configs/mapping/topics.yaml --connect --secon
 在 ROS 2 工作区准备 Livox SDK2、`livox_ros_driver2`、本项目的 `ros2/rsim_livox`，以及带 Livox CustomMsg 支持的 Super-LIO。先安装驱动，再配置和构建 Super-LIO，以便 CMake 找到 Livox 消息。SDK 网络 JSON 需匹配实际型号、雷达地址和主机地址。
 
 ```bash
-ros2 launch rsim_livox mid360.launch.py config:="$LIVOX_CONFIG" stamp_offset_s:="$LIVOX_TO_ROS_SECONDS"
+ros2 launch rsim_livox mid360.launch.py config:="$LIVOX_CONFIG" stamp_offset_s:="$LIVOX_TO_ROS_SECONDS" mounts_file:="$LIVOX_MOUNTS"
 ros2 launch rsim_livox super_lio.launch.py
 ```
 
 第一条命令接入原生 `/livox/lidar`（PointCloud2 模式）和 `/livox/imu`。默认复用当前 ROS 域内已发布点云的原生驱动，缺少发布者时启动驱动。第二条在另一终端运行上游 `Livox_mid360.py`，将其点云与 IMU 输入映射到下表的同一时间域。
 
-需要让 RSim 客户端通过 `load_rig(..., providers=False)` 读取雷达时，在第一条命令添加 `serve_rig:=true`。点云和 IMU 共享端口的历史容量分别为 16 和 64。
+`mounts_file` 保存相对机体的直接安装位姿。雷达节点启动时发布这些静态 TF，RViz 的 Fixed Frame 可直接选 `base_footprint`。外参文件按以下格式填写，位置单位为米，旋转为固定轴 XYZ 欧拉角（度）。未提供该文件时，适配器仅提供传感器系输出。
+
+```yaml
+sensor_params:
+  body_lidar:
+    wrd_frame: base_footprint
+    ego_frame: livox_frame
+    position: [<x>, <y>, <z>]
+    rotation: [<roll>, <pitch>, <yaw>]
+```
+
+雷达内置 IMU 可另填相同格式的 `body_imu`，其子坐标系为 `livox_imu`。需要让 RSim 客户端通过 `load_rig(..., providers=False)` 读取雷达时，在第一条命令添加 `serve_rig:=true`。点云和 IMU 共享端口的历史容量分别为 16 和 64。
 
 | 适配器输出 | 用法 |
 | --- | --- |
-| `/rsim/livox/points` | 标准 PointCloud2，保留点、强度、标签和扫描线，`timestamp` 为 ROS 时间域下的绝对秒。可供 RViz、预览程序和 rig 的 `ros2_topic` 工厂读取。 |
+| `/rsim/livox/points` | 配置外参后发布的机体系 PointCloud2。XYZ 已旋转和平移，可直接在 RViz 查看。原始零距离无回波的 XYZ 记为 NaN。 |
+| `/rsim/livox/points_sensor` | 雷达系 PointCloud2，保留原始 XYZ、强度、标签和扫描线，`timestamp` 为 ROS 时间域下的绝对秒。两种标准点云共享校正后的帧时间和逐点时间。原先使用 `/rsim/livox/points` 并自行应用雷达外参的程序应改订阅此话题。 |
 | `/rsim/livox/custom` | Super-LIO 原生 CustomMsg，`timebase` 和逐点 `offset_time` 的单位为纳秒。原始 PointCloud2 用双精度浮点数存储绝对纳秒，转换精度受该输入表示限制。 |
 | `/rsim/livox/imu` | 校正到相同时间域的 IMU，角速度为 rad/s，加速度为 m/s²。其坐标轴与雷达平行，独立安装原点在 `livox_imu`。 |
 
-将设备到 ROS 的时间偏移应用一次。硬件 PTP 与 ROS UTC 的转换取决于实际授时状态，可通过 `max_stamp_error_s` 对实机接收时刻做校验。在 RSim 的 mapping 配方中，将 `sources.lidar` 指向表中的标准点云、`clock` 设为 `ros:system`，将 `sources.imu` 指向同表的 IMU，`timing.lidar.offset_s` 设为零。另设 `livox_custom_topic: /rsim/livox/custom`，建图会直接订阅对应原生消息，并从安装的 `livox_360.yaml` 读取传感器、滤波和体素参数。机体坐标和相机光学外参由本机标定的 mounts 提供。
+将设备到 ROS 的时间偏移应用一次。硬件 PTP 与 ROS UTC 的转换取决于实际授时状态，可通过 `max_stamp_error_s` 对实机接收时刻做校验。在 RSim 的 mapping 配方中，将 `sources.lidar` 指向 `/rsim/livox/points_sensor`、`clock` 设为 `ros:system`，将 `sources.imu` 指向同表的 IMU，`timing.lidar.offset_s` 设为零。另设 `livox_custom_topic: /rsim/livox/custom`，建图会直接订阅对应原生消息，并从安装的 `livox_360.yaml` 读取传感器、滤波和体素参数。
+
+建图配方的 `external_mounts_file` 可指向雷达启动所用的同一份外参文件，相对路径按建图配方目录解析。建图使用文件中的数值计算几何，仅为配方内 `mounts` 所列的其他设备发布静态 TF。rig 的 `geometry_file` 也可以引用这份文件，通过 `mount.from: body_lidar` 或 `body_imu` 选取安装位姿。

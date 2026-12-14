@@ -14,7 +14,7 @@ class RVizBridge(Component):
         self.publishers, self.subscriptions = [], []
 
     async def open(self):
-        from geometry_msgs.msg import PoseStamped
+        from geometry_msgs.msg import PointStamped, PoseStamped
         from nav_msgs.msg import Path
         from std_msgs.msg import String
         node = self.ros.node
@@ -27,6 +27,9 @@ class RVizBridge(Component):
                                      lambda msg: self.pending.append(('goal', msg)), 1),
             node.create_subscription(String, self.settings['command_topic'],
                                      lambda msg: self.pending.append(('command', msg)), 8)]
+        if 'point_topic' in self.settings:
+            self.subscriptions.append(node.create_subscription(PointStamped, self.settings['point_topic'],
+                lambda msg: self.pending.append(('point', msg)), 1))
         self.path_pub = node.create_publisher(Path, self.settings['path_topic'], 1)
         self.trajectory_pub = node.create_publisher(Path, self.settings['trajectory_topic'], 1)
         self.status_pub = node.create_publisher(String, self.settings['status_topic'], 1)
@@ -39,13 +42,17 @@ class RVizBridge(Component):
             return
         kind, message = self.pending.popleft()
         try:
-            if kind == 'goal':
-                p, q = message.pose.position, message.pose.orientation
-                if not all(math.isfinite(v) for v in (p.x, p.y, p.z, q.x, q.y, q.z, q.w)):
+            if kind in ('goal', 'point'):
+                p = message.point if kind == 'point' else message.pose.position
+                if not all(math.isfinite(v) for v in (p.x, p.y, p.z)):
                     raise ValueError('non-finite RViz goal')
-                if abs(q.x)+abs(q.y) > .01 or abs(q.z*q.z+q.w*q.w-1) > .01:
-                    raise ValueError('RViz goal must have a planar unit quaternion')
-                yaw = math.atan2(2*q.w*q.z, 1-2*q.z*q.z)
+                yaw = None
+                if kind == 'goal':
+                    q = message.pose.orientation
+                    if (not all(math.isfinite(v) for v in (q.x, q.y, q.z, q.w))
+                            or abs(q.x)+abs(q.y) > .01 or abs(q.z*q.z+q.w*q.w-1) > .01):
+                        raise ValueError('RViz goal must have a planar unit quaternion')
+                    yaw = math.atan2(2*q.w*q.z, 1-2*q.z*q.z)
                 await self.device.goal(p.x, p.y, yaw, frame_id=message.header.frame_id)
                 result = await self.device.send({'op': self.settings['goal_action']})
             else:

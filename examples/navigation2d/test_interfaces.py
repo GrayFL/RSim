@@ -93,12 +93,12 @@ def test_rviz_goals_preview_pause_resume_end_use_the_command_service(monkeypatch
                  'ROS_DISCOVERY_SERVER', 'ROS_STATIC_PEERS'):
         monkeypatch.delenv(name, raising=False)
     from rsim.adapters.ros2.context import RosContext
-    from geometry_msgs.msg import PoseStamped
+    from geometry_msgs.msg import PointStamped, PoseStamped
     from nav_msgs.msg import Path as PathMessage
     from std_msgs.msg import String
     from .rviz import RVizBridge
     recipe = replace(Recipe.from_config(Path(__file__).with_name('simulation.example.yaml')),
-                     rviz={'enabled': True})
+                     rviz={'enabled': True, 'point_topic': '/clicked_point'})
     work, ros = Work(recipe), RosContext(max_callbacks=16)
     commands = NavigationCommands(work)
     name = 'nav_'+uuid.uuid4().hex
@@ -114,11 +114,13 @@ def test_rviz_goals_preview_pause_resume_end_use_the_command_service(monkeypatch
     async def run():
         async with Runtime(bridge):
             goal = ros.node.create_publisher(PoseStamped, '/goal_pose', 1)
+            point = ros.node.create_publisher(PointStamped, '/clicked_point', 1)
             command = ros.node.create_publisher(String, '/rsim/navigation2d/command', 8)
             paths = []
             sub = ros.node.create_subscription(PathMessage, '/rsim/navigation2d/path', paths.append, 1)
             try:
-                await until(lambda: goal.get_subscription_count() and command.get_subscription_count())
+                await until(lambda: goal.get_subscription_count() and point.get_subscription_count()
+                            and command.get_subscription_count())
                 message = PoseStamped()
                 message.header.frame_id = 'wrong_frame'
                 message.pose.position.x = 1.
@@ -130,6 +132,12 @@ def test_rviz_goals_preview_pause_resume_end_use_the_command_service(monkeypatch
                 goal.publish(message)
                 await until(lambda: commands.state == 'ready' and any(len(p.poses)==2 for p in paths))
                 assert work.started == 0, 'RViz default goal action only previews'
+                click = PointStamped()
+                click.header.frame_id = recipe.map_frame
+                click.point.x, click.point.y = .75, -.25
+                point.publish(click)
+                await until(lambda: commands.selected_goal == [.75, -.25] and commands.state == 'ready')
+                assert work.started == 0
                 pose = await client.pose.get(timeout=2)
                 assert isinstance(pose.data, Pose) and pose.data.wrd_frame == recipe.map_frame
                 for op, state in [('start','running'),('pause','paused'),('resume','running'),('end','ended')]:
@@ -141,6 +149,7 @@ def test_rviz_goals_preview_pause_resume_end_use_the_command_service(monkeypatch
                 assert all(p.header.frame_id == recipe.map_frame for p in paths)
             finally:
                 ros.node.destroy_subscription(sub)
+                ros.node.destroy_publisher(point)
                 ros.node.destroy_publisher(goal)
                 ros.node.destroy_publisher(command)
     asyncio.run(run())
